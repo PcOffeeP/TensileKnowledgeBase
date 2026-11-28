@@ -339,3 +339,41 @@ def test_pr_template_check_enforces_sections_labels_and_required_markers() -> No
     fail_missing = _run_pr_template_script(missing_risk)
     assert fail_missing.returncode != 0
     assert "重点审查与风险提示" in fail_missing.stdout
+
+    # 整篇正文包裹在 HTML 注释内应失败
+    commented_out = f"<!--\n{valid_body}\n-->"
+    fail_commented = _run_pr_template_script(commented_out)
+    assert fail_commented.returncode != 0
+    assert "缺少必需章节" in fail_commented.stdout
+
+
+def test_sync_and_clean_ignores_ambiguous_origin_main_tag(tmp_path: Path) -> None:
+    _, main_dir = _setup_temp_repo(tmp_path)
+    base_sha = _run(["git", "rev-parse", "HEAD"], cwd=main_dir).stdout.strip()
+
+    wt_dir = tmp_path / "wt-unmerged"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_dir), "-b", "work/demo", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_dir / "demo.txt").write_text("demo\n", encoding="utf-8")
+    _run(["git", "add", "demo.txt"], cwd=wt_dir)
+    _run(["git", "commit", "-m", "feat: demo"], cwd=wt_dir)
+
+    # 在本地集成分支制造未推送的合并提交 M，并打上同名轻量标签 origin/main
+    local_int = tmp_path / "wt-local-int"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(local_int), "-b", "tmp/int", "origin/main"],
+        cwd=main_dir,
+    )
+    _run(["git", "merge", "--no-ff", "work/demo", "-m", "Local unpushed merge"], cwd=local_int)
+    fake_merge_sha = _run(["git", "rev-parse", "HEAD"], cwd=local_int).stdout.strip()
+    _run(["git", "tag", "origin/main", fake_merge_sha], cwd=main_dir)
+
+    res = _run(["bash", "scripts/sync_and_clean.sh"], cwd=main_dir)
+    assert res.returncode == 0
+    # 主线不得被快进到未推送的本地合并提交，且 work/demo 不得被误清理
+    assert _run(["git", "rev-parse", "HEAD"], cwd=main_dir).stdout.strip() == base_sha
+    assert wt_dir.exists()
+    assert "work/demo" in _run(["git", "branch", "--list", "work/demo"], cwd=main_dir).stdout
+

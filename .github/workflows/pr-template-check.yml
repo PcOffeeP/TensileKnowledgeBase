@@ -30,7 +30,8 @@ jobs:
           import re
           import sys
 
-          body = os.environ.get("PR_BODY") or ""
+          raw_body = os.environ.get("PR_BODY") or ""
+          body = re.sub(r"<!--.*?-->", "", raw_body, flags=re.DOTALL)
           required_sections = [
               "## 一句话总结",
               "## 提交步骤清单",
@@ -70,7 +71,7 @@ jobs:
               start = match.end()
               next_heading = re.search(r"(?m)^##\s+", body[start:])
               section = body[start : start + next_heading.start()] if next_heading else body[start:]
-              cleaned = re.sub(r"<!--.*?-->", "", section, flags=re.DOTALL).strip()
+              cleaned = section.strip()
               if not cleaned:
                   empty.append(heading)
                   continue

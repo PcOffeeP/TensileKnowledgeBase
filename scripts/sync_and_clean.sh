@@ -21,7 +21,7 @@ set -euo pipefail
 
 REMOTE="origin"
 MAIN_BRANCH="main"
-MAIN_REF="${REMOTE}/${MAIN_BRANCH}"
+MAIN_REF="refs/remotes/${REMOTE}/${MAIN_BRANCH}"
 DRY_RUN=false
 
 if [ "${1:-}" = "--dry-run" ]; then
@@ -35,15 +35,20 @@ CURRENT_TOPLEVEL="$(git rev-parse --show-toplevel)"
 CURRENT_REALPATH="$(cd "$CURRENT_TOPLEVEL" && pwd -P)"
 
 echo "==> 1/4 拉取远程最新状态并清理已删远程引用 (${REMOTE})..."
-git fetch --prune "$REMOTE"
+if $DRY_RUN; then
+  echo "  [dry-run] 将拉取远程最新状态: git fetch --prune ${REMOTE}（预演模式只读，基于当前本地远端跟踪引用评估）"
+else
+  git fetch --prune "$REMOTE"
+fi
 
-if ! git rev-parse --verify --quiet "$MAIN_REF" >/dev/null; then
-  echo "❌ 找不到远端主线引用 ${MAIN_REF}，已中止。" >&2
+MAIN_SHA="$(git rev-parse --verify --quiet "${MAIN_REF}^{commit}" || true)"
+if [ -z "$MAIN_SHA" ]; then
+  echo "❌ 找不到远端主线提交 ${MAIN_REF}，已中止。" >&2
   exit 1
 fi
 
 # 收集远端主线一阶历史中所有合并提交的第 2+ 父提交 SHA（即真正被 merge commit 合入的分支尖端）
-MERGED_TIPS="$(git log --merges --first-parent --format='%P' "$MAIN_REF" | awk '{for (i=2; i<=NF; i++) print $i}')"
+MERGED_TIPS="$(git log --merges --first-parent --format='%P' "$MAIN_SHA" | awk '{for (i=2; i<=NF; i++) print $i}')"
 
 is_merged_via_merge_commit() {
   local branch="$1"
@@ -170,9 +175,9 @@ if [ -n "$MAIN_WT" ] && [ -d "$MAIN_WT" ]; then
     elif [ "$main_hidden_rc" -ne 0 ]; then
       echo "  ⚠️ 无法检测主工作区索引标记，保守跳过同步: $MAIN_WT"
     elif $DRY_RUN; then
-      echo "  [dry-run] 将同步主工作区: git -C \"$MAIN_WT\" merge --ff-only --no-overwrite-ignore ${MAIN_REF}"
+      echo "  [dry-run] 将同步主工作区: git -C \"$MAIN_WT\" merge --ff-only --no-overwrite-ignore ${MAIN_SHA}"
     else
-      if ! git -C "$MAIN_WT" merge --ff-only --no-overwrite-ignore "$MAIN_REF"; then
+      if ! git -C "$MAIN_WT" merge --ff-only --no-overwrite-ignore "$MAIN_SHA"; then
         echo "  ⚠️ 跳过主工作区同步（fast-forward 受阻，已保留本地文件）: $MAIN_WT"
       fi
     fi
