@@ -1,0 +1,63 @@
+# TensileKnowledgeBase
+
+面向材料拉伸试验的多源实验数据分层治理、标准摘要与开放获取（OA）文献双路混合检索（`Chroma + BM25`）及五类实体知识图谱（`Neo4j`）原型系统。
+
+完整架构设计、SQLite 12+1 表契约与分阶段验收标准见 **[docs/DESIGN.md](docs/DESIGN.md)**；当前任务进度与下一步计划见 **[docs/TODO.md](docs/TODO.md)**；协作边界与安全红线见 **[AGENTS.md](AGENTS.md)**。
+
+---
+
+## 目录结构
+
+```text
+TensileKnowledgeBase/
+├── pyproject.toml                 # uv 项目配置与按阶段可选依赖组 (curves / rag / docling / kg / dev)
+├── compose.yaml                   # 本地按需启动的 Neo4j 5 Community 容器配置
+├── config/
+│   └── sources.example.yaml       # 外部只读数据源路径示例（本地复制为 sources.local.yaml 使用）
+├── data/
+│   ├── standards/                 # 人工整理的标准核心判据摘要 YAML（严禁存放受版权保护的标准全文 PDF）
+│   ├── eval/                      # 检索评测问题集与标准答案出处（Stage 2 填充）
+│   └── raw/                       # 本地原始公开曲线与 OA 论文缓存目录（已被 Git 忽略）
+├── docs/
+│   ├── DESIGN.md                  # 初步整体架构设计方案与表结构契约
+│   └── TODO.md                    # 阶段任务台账
+├── src/tensile_kb/
+│   ├── cli.py                     # `tkb` 命令行入口 (init-db / doctor / schema-info)
+│   ├── config.py                  # 配置与外部只读源路径解析
+│   ├── domain/
+│   │   ├── enums.py               # 模态、应变方式、复核状态、证据层级等核心枚举
+│   │   └── models.py              # Pydantic v2 领域契约与跨字段不变量校验
+│   └── db/
+│       ├── schema.sql             # SQLite 唯一事实主库幂等建表 DDL（含外键与 CHECK 硬约束）
+│       └── connection.py          # 数据库连接、WAL/外键初始化与元数据自省
+├── tests/
+│   └── test_bootstrap_and_contracts.py
+└── var/                           # 运行时主库 (tensile_kb.db) 与可重建索引目录（已被 Git 忽略）
+```
+
+---
+
+## 快速开始
+
+### 1. 初始化虚拟环境（核心层 + 开发测试）
+
+```bash
+cd TensileKnowledgeBase
+uv sync --extra dev
+```
+
+*(后续进入曲线处理、混合检索或 Neo4j 同步阶段时，可按需追加 `--extra curves`、`--extra rag`、`--extra kg`。)*
+
+### 2. 初始化 SQLite 唯一事实主库与环境自检
+
+```bash
+uv run tkb init-db
+uv run tkb schema-info
+uv run tkb doctor
+```
+
+### 3. 运行离线契约与建库测试
+
+```bash
+uv run pytest
+```

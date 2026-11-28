@@ -1,0 +1,153 @@
+"""TensileKnowledgeBase 命令行工具 (`tkb`)."""
+
+from __future__ import annotations
+
+import csv
+import importlib.util
+import json
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from tensile_kb.config import find_project_root, load_external_sources, resolve_db_path
+from tensile_kb.db.connection import SCHEMA_VERSION, init_database, list_table_counts
+
+app = typer.Typer(
+    name="tkb",
+    help="TensileKnowledgeBase: 多材料拉伸实验数据治理、混合检索与知识图谱 CLI",
+    no_args_is_help=True,
+)
+
+
+@app.command("init-db")
+def cmd_init_db(
+    db_path: Annotated[
+        Path | None,
+        typer.Option("--db", help="自定义 SQLite 数据库文件路径（默认 var/tensile_kb.db）"),
+    ] = None,
+) -> None:
+    """幂等初始化 SQLite 唯一事实主库与全部表结构."""
+    target = db_path.expanduser().resolve() if db_path else resolve_db_path()
+    tables = init_database(target)
+    typer.echo(f"[OK] SQLite 主库已就绪: {target}")
+    typer.echo(
+        f"[OK] Schema 版本: {SCHEMA_VERSION} | 共 {len(tables)} 张表 (12 张业务表 + 1 张迁移表): "
+        f"{', '.join(tables)}"
+    )
+
+
+@app.command("schema-info")
+def cmd_schema_info(
+    db_path: Annotated[
+        Path | None, typer.Option("--db", help="指定只读检查的 SQLite 数据库路径")
+    ] = None,
+) -> None:
+    """以只读模式查看 SQLite 数据库各张表的记录行数统计."""
+    target = db_path.expanduser().resolve() if db_path else resolve_db_path()
+    if not target.is_file():
+        typer.echo(f"[WARN] 数据库尚未创建: {target}（请先运行 `uv run tkb init-db`）")
+        raise typer.Exit(code=1)
+    counts = list_table_counts(target)
+    typer.echo(f"数据库路径: {target}")
+    for tbl, cnt in counts.items():
+        typer.echo(f"  - {tbl:22s}: {cnt}")
+
+
+def _probe_visual_csv_readonly(path: Path) -> str:
+    """只读探测 28 列视觉标注 CSV 的行数与表头（兼容 UTF-8 BOM）."""
+    if not path.is_file():
+        return "缺失（待准备或检查路径配置）"
+    with path.open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh)
+        header = next(reader, None)
+        if not header:
+            return "空文件"
+        row_count = sum(1 for _ in reader)
+        return f"可读 | 列数={len(header)} (首列={header[0]!r}) | 数据行数={row_count}"
+
+
+def _count_visible_files_recursive(directory: Path) -> int:
+    """递归统计目录下非隐藏普通文件总数."""
+    total = 0
+    for child in directory.rglob("*"):
+        if child.is_file() and not any(
+            part.startswith(".") for part in child.relative_to(directory).parts
+        ):
+            total += 1
+    return total
+
+
+@app.command("doctor")
+def cmd_doctor(
+    as_json: Annotated[
+        bool, typer.Option("--json", help="以 JSON 格式输出诊断结果")
+    ] = False,
+) -> None:
+    """零副作用只读检查主库状态、外部数据源可达性与按阶段可选依赖安装情况."""
+    root = find_project_root()
+    db_path = resolve_db_path(root)
+    sources = load_external_sources(root)
+    standards_seed = root / "data" / "standards" / "standards_seed.yaml"
+
+    source_report: dict[str, str] = {}
+    for key, p in sources.items():
+        if key.endswith("_csv"):
+            source_report[key] = f"{p} -> {_probe_visual_csv_readonly(p)}"
+        elif p.is_file():
+            source_report[key] = f"{p} -> 文件存在 ({p.stat().st_size} bytes)"
+        elif p.is_dir():
+            file_cnt = _count_visible_files_recursive(p)
+            source_report[key] = f"{p} -> 目录存在 ({file_cnt} 个可见文件)"
+        else:
+            source_report[key] = f"{p} -> 尚未就绪（Stage 1/2 按需放入）"
+
+    optional_pkgs = {
+        "curves (numpy/scipy/openpyxl)": all(
+            importlib.util.find_spec(m) is not None for m in ("numpy", "scipy", "openpyxl")
+        ),
+        "rag (pymupdf/rank_bm25/jieba/chromadb/sentence_transformers)": all(
+            importlib.util.find_spec(m) is not None
+            for m in ("fitz", "rank_bm25", "jieba", "chromadb", "sentence_transformers")
+        ),
+        "docling": importlib.util.find_spec("docling") is not None,
+        "kg (neo4j)": importlib.util.find_spec("neo4j") is not None,
+    }
+
+    payload = {
+        "project_root": str(root),
+        "sqlite_db": {
+            "path": str(db_path),
+            "initialized": db_path.is_file(),
+            "table_counts": list_table_counts(db_path) if db_path.is_file() else {},
+        },
+        "standards_seed_exists": standards_seed.is_file(),
+        "external_sources": source_report,
+        "optional_dependency_groups": optional_pkgs,
+    }
+
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    typer.echo(f"=== TensileKnowledgeBase 环境与数据源诊断 ({root}) ===")
+    typer.echo(
+        f"[主库] {db_path} ({'已初始化' if db_path.is_file() else '未初始化，可运行 tkb init-db'})"
+    )
+    typer.echo(
+        f"[标准摘要种子] {standards_seed} ({'已就绪' if standards_seed.is_file() else '缺失'})"
+    )
+    typer.echo("\n[外部只读源探测]")
+    for k, desc in source_report.items():
+        typer.echo(f"  - {k}: {desc}")
+    typer.echo("\n[按阶段可选依赖组]")
+    for grp, installed in optional_pkgs.items():
+        typer.echo(f"  - {grp}: {'已安装' if installed else '未安装（进入对应阶段时 uv sync --extra 安装）'}")
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+# 外部只读数据源路径模板
+# 使用方式：复制为同目录 `sources.local.yaml`（已被 .gitignore 忽略）并按本机实际路径修改。
+# 铁律：本项目对外部仓库路径仅执行只读打开，所有数据库、缓存与快照均写入本项目 `var/` 或 `data/raw/`。
+
+external_sources:
+  real_visual_csv: "../TensileAgent-Finetune/data/annotation-table-full.csv"
+  synthetic_visual_csv: "../BlenderTensileVideo/datasets/video-V1/labels.csv"
+  synthetic_manifest_json: "../BlenderTensileVideo/datasets/video-V1/manifest.json"
+  oa_papers_dir: "data/raw/oa_papers"
+  public_curves_dir: "data/raw/public_curves"
+  scalar_benchmarks_dir: "data/raw/scalar_benchmarks"
