@@ -22,16 +22,20 @@ TensileKnowledgeBase/
 │   ├── DESIGN.md                  # 初步整体架构设计方案与表结构契约
 │   └── TODO.md                    # 阶段任务台账
 ├── src/tensile_kb/
-│   ├── cli.py                     # `tkb` 命令行入口 (init-db / doctor / schema-info)
-│   ├── config.py                  # 配置与外部只读源路径解析
+│   ├── cli.py                     # `tkb` 命令行入口 (init-db / doctor / schema-info / audit)
+│   ├── audit.py                   # 只读全库不变量与 docs/results 合规审计器
+│   ├── config.py                  # 配置、外部只读源与产物写路径白名单守卫
 │   ├── domain/
-│   │   ├── enums.py               # 模态、应变方式、复核状态、证据层级等核心枚举
+│   │   ├── enums.py               # 模态、应变方式、五态视觉标签、复核状态、自动标记与证据层级
 │   │   └── models.py              # Pydantic v2 领域契约与跨字段不变量校验
 │   └── db/
-│       ├── schema.sql             # SQLite 唯一事实主库幂等建表 DDL（含外键与 CHECK 硬约束）
-│       └── connection.py          # 数据库连接、WAL/外键初始化与元数据自省
+│       ├── migrations/
+│       │   └── 0001_initial_core.sql  # SQLite 唯一事实主库基线 DDL（含复合外键、CHECK 与部分唯一索引）
+│       └── connection.py          # 数据库连接、顺序迁移、校验和与迁移前备份
 ├── tests/
-│   └── test_bootstrap_and_contracts.py
+│   ├── test_bootstrap_and_contracts.py
+│   ├── test_migrations_and_audit.py
+│   └── test_pr_workflow.py
 └── var/                           # 运行时主库 (tensile_kb.db) 与可重建索引目录（已被 Git 忽略）
 ```
 
@@ -48,16 +52,18 @@ uv sync --extra dev
 
 *(后续进入曲线处理、混合检索或 Neo4j 同步阶段时，可按需追加 `--extra curves`、`--extra rag`、`--extra kg`。)*
 
-### 2. 初始化 SQLite 唯一事实主库与环境自检
+### 2. 初始化 SQLite 唯一事实主库、环境自检与不变量审计
 
 ```bash
 uv run tkb init-db
 uv run tkb schema-info
 uv run tkb doctor
+uv run tkb audit --strict
 ```
 
-### 3. 运行离线契约与建库测试
+### 3. 运行离线契约、迁移与审计测试
 
 ```bash
-uv run pytest
+uv run --extra dev pytest
+uv run --extra dev ruff check .
 ```
