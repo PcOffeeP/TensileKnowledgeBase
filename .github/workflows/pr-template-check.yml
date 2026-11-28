@@ -35,10 +35,14 @@ jobs:
               "## 一句话总结",
               "## 提交步骤清单",
               "## 准入检查实测结果",
+              "## 重点审查与风险提示",
           ]
           placeholder_tokens = [
               "<commit hash / 简述>",
           ]
+          blank_label_re = re.compile(
+              r"^(\s*)[-*]\s+(?:\[[\sxX]\]\s+)?(?:\*\*[^*\n]+\*\*|`[^`\n]+`|[^:：\n]+)\s*[:：]\s*$"
+          )
 
           missing = []
           empty = []
@@ -56,16 +60,36 @@ jobs:
               cleaned = re.sub(r"<!--.*?-->", "", section, flags=re.DOTALL).strip()
               if not cleaned:
                   empty.append(heading)
-              elif any(tok in cleaned for tok in placeholder_tokens):
+                  continue
+
+              lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+              has_content_line = any(not blank_label_re.match(ln) for ln in lines)
+              if not has_content_line:
+                  empty.append(heading)
+                  continue
+
+              has_unfilled_label = False
+              for idx, ln in enumerate(lines):
+                  m = blank_label_re.match(ln)
+                  if not m:
+                      continue
+                  indent = len(m.group(1))
+                  next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+                  next_indent = len(next_line) - len(next_line.lstrip(" \t"))
+                  if not next_line or next_indent <= indent:
+                      has_unfilled_label = True
+                      break
+
+              if any(tok in cleaned for tok in placeholder_tokens) or has_unfilled_label:
                   unfilled.append(heading)
 
           if missing or empty or unfilled:
               if missing:
                   print(f"❌ PR 正文缺少必需章节: {missing}")
               if empty:
-                  print(f"❌ PR 正文以下章节内容为空（请填写实际内容，不要只留模板注释）: {empty}")
+                  print(f"❌ PR 正文以下章节内容为空（请填写实际内容，不要只留模板注释或空白标签）: {empty}")
               if unfilled:
-                  print(f"❌ PR 正文以下章节仍包含未替换的模板占位符: {unfilled}")
+                  print(f"❌ PR 正文以下章节仍包含未填写的模板条目或占位符: {unfilled}")
               sys.exit(1)
 
           print("✅ PR 正文模板章节完整且已填写。")

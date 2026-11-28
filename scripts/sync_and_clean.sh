@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # 同步主线并安全清理已通过 Merge Commit 合并的 work/* worktree 与本地分支。
 #
-# 四重安全锁（全部满足才会清理，否则自动跳过）：
+# 五重安全锁（全部满足才会清理，否则自动跳过）：
 #   1. 仅处理 work/* 分支（绝不触碰主线或其他分支）
 #   2. 该分支尖端 SHA 必须确已作为某个合并提交的第 2 父提交（^2）进入
 #      origin/main 的一阶历史（杜绝误删刚从主线切出的新分支！）
 #   3. 对应 worktree 必须完全干净（无未提交修改、无未跟踪文件）且未被 lock
-#   4. 绝不删除当前命令运行所在的 worktree
+#   4. 对应 worktree 不得包含除白名单可重建缓存外的被忽略本地数据（如 var/、data/raw/、.env、config/sources.local.yaml）
+#   5. 绝不删除当前命令运行所在的 worktree，且绝不自动执行仓库级 git worktree prune
 #
 # 注意：本脚本按 Create a merge commit 合并策略判定“已合并”。
 # 若某分支曾被手动 Squash / Rebase 合并，本脚本会保守跳过，需人工确认后 git branch -D。
@@ -48,6 +49,43 @@ is_merged_via_merge_commit() {
   local tip
   tip="$(git rev-parse --verify --quiet "refs/heads/${branch}" || true)"
   [ -n "$tip" ] && grep -Fxq "$tip" <<< "$MERGED_TIPS"
+}
+
+# 仅放行明确可由工具自动重建的本地缓存路径；任何本地数据库、原始数据、私有配置或未知忽略文件一律阻止删除
+is_ephemeral_cache_path() {
+  local rel="$1"
+  case "$rel" in
+    .venv/|.pytest_cache/|.ruff_cache/|.mypy_cache/|__pycache__/|*/__pycache__/|*.egg-info/|*/*.egg-info/|*.pyc|*.pyo|*.pyd|.DS_Store|*/.DS_Store)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+PROTECTED_IGNORED=()
+check_protected_ignored() {
+  local wt="$1"
+  PROTECTED_IGNORED=()
+  local tmp_list
+  tmp_list="$(mktemp)"
+  if ! git -C "$wt" ls-files --others --ignored --exclude-standard --directory -z > "$tmp_list"; then
+    rm -f "$tmp_list"
+    return 2
+  fi
+  local raw_entry=""
+  while IFS= read -r -d '' raw_entry; do
+    [ -z "$raw_entry" ] && continue
+    if ! is_ephemeral_cache_path "$raw_entry"; then
+      PROTECTED_IGNORED+=("$raw_entry")
+    fi
+  done < "$tmp_list"
+  rm -f "$tmp_list"
+  if [ "${#PROTECTED_IGNORED[@]}" -gt 0 ]; then
+    return 1
+  fi
+  return 0
 }
 
 MAIN_WT=""
@@ -110,61 +148,75 @@ removed_wt_count=0
 skipped_wt_count=0
 PLANNED_REMOVED_BRANCHES=""
 
-for i in "${!WORK_WT_PATHS[@]}"; do
-  p="${WORK_WT_PATHS[$i]}"
-  b="${WORK_WT_BRANCHES[$i]}"
-  locked="${WORK_WT_LOCKED[$i]}"
+if [ "${#WORK_WT_PATHS[@]}" -gt 0 ]; then
+  for i in "${!WORK_WT_PATHS[@]}"; do
+    p="${WORK_WT_PATHS[$i]}"
+    b="${WORK_WT_BRANCHES[$i]}"
+    locked="${WORK_WT_LOCKED[$i]}"
 
-  if [ ! -d "$p" ]; then
-    echo "  ℹ️ 目录已不存在，稍后将由 worktree prune 清理: $p ($b)"
-    if $DRY_RUN; then
-      PLANNED_REMOVED_BRANCHES+="${b}"$'\n'
-    fi
-    continue
-  fi
-
-  if [ "$locked" = "1" ]; then
-    echo "  ⏭️ 跳过已锁定的 worktree (locked): $b ($p)"
-    skipped_wt_count=$((skipped_wt_count + 1))
-    continue
-  fi
-
-  p_real="$(cd "$p" && pwd -P)"
-  if [ "$p_real" = "$CURRENT_REALPATH" ]; then
-    echo "  ⏭️ 跳过当前所在工作区: $p ($b)"
-    skipped_wt_count=$((skipped_wt_count + 1))
-    continue
-  fi
-
-  if ! is_merged_via_merge_commit "$b"; then
-    echo "  ⏭️ 跳过未通过 merge commit 合入主线的分支（含刚切出的新分支）: $b ($p)"
-    skipped_wt_count=$((skipped_wt_count + 1))
-    continue
-  fi
-
-  if [ -n "$(git -C "$p" status --porcelain)" ]; then
-    echo "  ⏭️ 跳过含未提交改动的工作区: $b ($p)"
-    skipped_wt_count=$((skipped_wt_count + 1))
-    continue
-  fi
-
-  if $DRY_RUN; then
-    echo "  [dry-run] 将删除已合并且干净的 worktree: $p ($b)"
-    PLANNED_REMOVED_BRANCHES+="${b}"$'\n'
-  else
-    if git worktree remove "$p"; then
-      echo "  🧹 已删除 worktree: $p ($b)"
-    else
-      echo "  ⚠️ 删除 worktree 失败，已跳过: $p ($b)"
+    if [ ! -d "$p" ]; then
+      echo "  ⚠️ 跳过路径失联的 worktree（不会自动 prune；请人工确认是否移动目录并按需执行 git worktree repair 或 git worktree prune）: $p ($b)"
       skipped_wt_count=$((skipped_wt_count + 1))
       continue
     fi
-  fi
-  removed_wt_count=$((removed_wt_count + 1))
-done
 
-if ! $DRY_RUN; then
-  git worktree prune
+    if [ "$locked" = "1" ]; then
+      echo "  ⏭️ 跳过已锁定的 worktree (locked): $b ($p)"
+      skipped_wt_count=$((skipped_wt_count + 1))
+      continue
+    fi
+
+    p_real="$(cd "$p" && pwd -P)"
+    if [ "$p_real" = "$CURRENT_REALPATH" ]; then
+      echo "  ⏭️ 跳过当前所在工作区: $p ($b)"
+      skipped_wt_count=$((skipped_wt_count + 1))
+      continue
+    fi
+
+    if ! is_merged_via_merge_commit "$b"; then
+      echo "  ⏭️ 跳过未通过 merge commit 合入主线的分支（含刚切出的新分支）: $b ($p)"
+      skipped_wt_count=$((skipped_wt_count + 1))
+      continue
+    fi
+
+    if ! status_out="$(git -C "$p" status --porcelain)"; then
+      echo "  ⚠️ 无法读取工作区状态，保守跳过: $b ($p)"
+      skipped_wt_count=$((skipped_wt_count + 1))
+      continue
+    fi
+
+    if [ -n "$status_out" ]; then
+      echo "  ⏭️ 跳过含未提交改动的工作区: $b ($p)"
+      skipped_wt_count=$((skipped_wt_count + 1))
+      continue
+    fi
+
+    ignored_rc=0
+    check_protected_ignored "$p" || ignored_rc=$?
+    if [ "$ignored_rc" -eq 1 ]; then
+      echo "  ⏭️ 跳过含被忽略本地数据的工作区 (${PROTECTED_IGNORED[*]}): $b ($p)"
+      skipped_wt_count=$((skipped_wt_count + 1))
+      continue
+    elif [ "$ignored_rc" -ne 0 ]; then
+      echo "  ⚠️ 无法检测被忽略文件，保守跳过: $b ($p)"
+      skipped_wt_count=$((skipped_wt_count + 1))
+      continue
+    fi
+
+    if $DRY_RUN; then
+      echo "  [dry-run] 将删除已合并且干净的 worktree: $p ($b)"
+      PLANNED_REMOVED_BRANCHES+="${b}"$'\n'
+    else
+      if git worktree remove "$p"; then
+        echo "  🧹 已删除 worktree: $p ($b)"
+      else
+        echo "  ⚠️ 删除 worktree 失败，已跳过: $p ($b)"
+        skipped_wt_count=$((skipped_wt_count + 1))
+        continue
+      fi
+    fi
+    removed_wt_count=$((removed_wt_count + 1))
+  done
 fi
 
 echo "==> 4/4 扫描并安全清理已合并且未检出的本地 work/* 分支..."

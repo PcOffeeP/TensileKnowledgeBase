@@ -1,0 +1,233 @@
+"""PR 工作流脚本与模板校验回归测试。"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SYNC_SCRIPT = REPO_ROOT / "scripts" / "sync_and_clean.sh"
+TEMPLATE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-template-check.yml"
+
+
+def _run(
+    cmd: list[str],
+    cwd: Path,
+    *,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    merged_env = os.environ.copy()
+    merged_env.setdefault("GIT_AUTHOR_NAME", "Test User")
+    merged_env.setdefault("GIT_AUTHOR_EMAIL", "test@example.com")
+    merged_env.setdefault("GIT_COMMITTER_NAME", "Test User")
+    merged_env.setdefault("GIT_COMMITTER_EMAIL", "test@example.com")
+    if env:
+        merged_env.update(env)
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=merged_env,
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def _setup_temp_repo(tmp_path: Path) -> tuple[Path, Path]:
+    """创建本地 bare origin 与 main 主工作区，并放入 sync_and_clean.sh。"""
+    origin_dir = tmp_path / "origin.git"
+    main_dir = tmp_path / "main-repo"
+    _run(["git", "init", "--bare", str(origin_dir)], cwd=tmp_path)
+    _run(["git", "init", "-b", "main", str(main_dir)], cwd=tmp_path)
+    _run(["git", "remote", "add", "origin", str(origin_dir)], cwd=main_dir)
+
+    (main_dir / ".gitignore").write_text(
+        ".venv/\n.pytest_cache/\n__pycache__/\n*.pyc\nvar/\ndata/raw/\nconfig/sources.local.yaml\n.env\n",
+        encoding="utf-8",
+    )
+    scripts_dir = main_dir / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(SYNC_SCRIPT, scripts_dir / "sync_and_clean.sh")
+    (main_dir / "README.md").write_text("init\n", encoding="utf-8")
+
+    _run(["git", "add", "."], cwd=main_dir)
+    _run(["git", "commit", "-m", "chore: init"], cwd=main_dir)
+    _run(["git", "push", "-u", "origin", "main"], cwd=main_dir)
+    return origin_dir, main_dir
+
+
+def _merge_branch_via_merge_commit(origin_dir: Path, tmp_path: Path, branch: str) -> None:
+    """在独立临时克隆中模拟远端 Create a merge commit 合并并推送到 origin/main。"""
+    merger_dir = tmp_path / f"merger-{branch.replace('/', '-')}"
+    _run(["git", "clone", str(origin_dir), str(merger_dir)], cwd=tmp_path)
+    _run(["git", "checkout", "main"], cwd=merger_dir)
+    _run(["git", "merge", "--no-ff", f"origin/{branch}", "-m", f"Merge {branch}"], cwd=merger_dir)
+    _run(["git", "push", "origin", "main"], cwd=merger_dir)
+
+
+def test_sync_and_clean_removes_clean_merged_worktree_with_ephemeral_caches(tmp_path: Path) -> None:
+    origin_dir, main_dir = _setup_temp_repo(tmp_path)
+    wt_dir = tmp_path / "wt-clean"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_dir), "-b", "work/clean-demo", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_dir / "feature.txt").write_text("ok\n", encoding="utf-8")
+    _run(["git", "add", "feature.txt"], cwd=wt_dir)
+    _run(["git", "commit", "-m", "feat: add feature"], cwd=wt_dir)
+    _run(["git", "push", "-u", "origin", "work/clean-demo"], cwd=wt_dir)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/clean-demo")
+
+    # 放入明确允许重建的缓存目录（.venv / .pytest_cache / __pycache__）
+    (wt_dir / ".venv" / "bin").mkdir(parents=True)
+    (wt_dir / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+    (wt_dir / ".pytest_cache").mkdir()
+    (wt_dir / ".pytest_cache" / "README.md").write_text("cache", encoding="utf-8")
+    (wt_dir / "__pycache__").mkdir()
+    (wt_dir / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
+
+    res = _run(["bash", "scripts/sync_and_clean.sh"], cwd=main_dir)
+    assert res.returncode == 0
+    assert not wt_dir.exists()
+    branches = _run(["git", "branch", "--list", "work/clean-demo"], cwd=main_dir).stdout.strip()
+    assert branches == ""
+
+
+def test_sync_and_clean_skips_merged_worktree_with_gitignored_local_data(tmp_path: Path) -> None:
+    origin_dir, main_dir = _setup_temp_repo(tmp_path)
+    wt_dir = tmp_path / "wt-with-db"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_dir), "-b", "work/db-demo", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_dir / "doc.txt").write_text("ok\n", encoding="utf-8")
+    _run(["git", "add", "doc.txt"], cwd=wt_dir)
+    _run(["git", "commit", "-m", "docs: add doc"], cwd=wt_dir)
+    _run(["git", "push", "-u", "origin", "work/db-demo"], cwd=wt_dir)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/db-demo")
+
+    # 模拟在该 worktree 中运行 tkb init-db 生成的被忽略本地数据库
+    db_file = wt_dir / "var" / "tensile_kb.db"
+    db_file.parent.mkdir(parents=True)
+    db_file.write_bytes(b"sqlite-data")
+
+    res = _run(["bash", "scripts/sync_and_clean.sh"], cwd=main_dir)
+    assert res.returncode == 0
+    assert "跳过含被忽略本地数据的工作区" in res.stdout
+    assert "var/" in res.stdout
+    assert db_file.exists()
+    assert db_file.read_bytes() == b"sqlite-data"
+    branches = _run(["git", "branch", "--list", "work/db-demo"], cwd=main_dir).stdout.strip()
+    assert "work/db-demo" in branches
+
+
+def test_sync_and_clean_never_prunes_moved_unrepaired_worktree(tmp_path: Path) -> None:
+    _, main_dir = _setup_temp_repo(tmp_path)
+    other_wt = tmp_path / "wt-moved-src"
+    moved_wt = tmp_path / "wt-moved-dst"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(other_wt), "-b", "feat/manual-branch", "origin/main"],
+        cwd=main_dir,
+    )
+    # 制造暂存区内容与工作树不同的状态，然后手动 mv 目录但暂未执行 git worktree repair
+    (other_wt / "README.md").write_text("staged-version\n", encoding="utf-8")
+    _run(["git", "add", "README.md"], cwd=other_wt)
+    (other_wt / "README.md").write_text("unstaged-version\n", encoding="utf-8")
+    shutil.move(str(other_wt), str(moved_wt))
+
+    admin_dirs_before = sorted((main_dir / ".git" / "worktrees").iterdir())
+    assert len(admin_dirs_before) == 1
+
+    res = _run(["bash", "scripts/sync_and_clean.sh"], cwd=main_dir)
+    assert res.returncode == 0
+
+    # 关键断言：不得执行仓库级 git worktree prune，moved worktree 的管理目录与暂存区完好无损
+    admin_dirs_after = sorted((main_dir / ".git" / "worktrees").iterdir())
+    assert admin_dirs_after == admin_dirs_before
+    _run(["git", "worktree", "repair", str(moved_wt)], cwd=main_dir)
+    staged_blob = _run(["git", "show", ":README.md"], cwd=moved_wt).stdout
+    assert staged_blob == "staged-version\n"
+
+
+def _run_pr_template_script(pr_body: str) -> subprocess.CompletedProcess[str]:
+    workflow = yaml.safe_load(TEMPLATE_WORKFLOW.read_text(encoding="utf-8"))
+    run_cmd = workflow["jobs"]["pr-template-check"]["steps"][0]["run"]
+    return _run(
+        ["bash", "-euo", "pipefail", "-c", run_cmd],
+        cwd=REPO_ROOT,
+        env={"PR_BODY": pr_body},
+        check=False,
+    )
+
+
+def test_pr_template_check_accepts_complete_body_and_rejects_blank_labels() -> None:
+    valid_body = """## 一句话总结
+
+新增流程守卫与回归测试。
+
+## 提交步骤清单
+
+- [x] Step 1: `abc1234` 新增脚本与测试
+
+## 准入检查实测结果
+
+- `uv run --extra dev pytest`：8 passed
+- `uv run tkb init-db` & `uv run tkb doctor`：通过
+- 其他项目专属检查：
+  - `bash -n scripts/sync_and_clean.sh` 通过
+
+## 重点审查与风险提示
+
+- **涉及范围**：仅工作流脚本与测试
+- **需要重点核对的点**：被忽略数据保护逻辑
+- **已知边界 / 待后续跟进**：
+  - 项目 CI 测试按需暂置
+"""
+    ok = _run_pr_template_script(valid_body)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+    # 保留空白默认标签条目应失败
+    blank_labels_body = """## 一句话总结
+
+填了总结。
+
+## 提交步骤清单
+
+- [x] Step 1: `abc1234` 提交
+
+## 准入检查实测结果
+
+- `uv run --extra dev pytest`：
+- `uv run tkb init-db` & `uv run tkb doctor`：
+
+## 重点审查与风险提示
+
+- **涉及范围**：脚本
+- **需要重点核对的点**：无
+- **已知边界 / 待后续跟进**：无
+"""
+    fail_blank = _run_pr_template_script(blank_labels_body)
+    assert fail_blank.returncode != 0
+    assert "准入检查实测结果" in fail_blank.stdout
+
+    # 缺少「重点审查与风险提示」应失败
+    missing_risk = """## 一句话总结
+
+填了总结。
+
+## 提交步骤清单
+
+- [x] Step 1: `abc1234` 提交
+
+## 准入检查实测结果
+
+- `uv run --extra dev pytest`：8 passed
+"""
+    fail_missing = _run_pr_template_script(missing_risk)
+    assert fail_missing.returncode != 0
+    assert "重点审查与风险提示" in fail_missing.stdout
