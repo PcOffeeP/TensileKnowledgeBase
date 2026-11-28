@@ -6,6 +6,8 @@ external_sources:
   real_visual_csv: "../TensileAgent-Finetune/data/annotation-table-full.csv"
   synthetic_visual_csv: "../BlenderTensileVideo/datasets/video-V1/labels.csv"
   synthetic_manifest_json: "../BlenderTensileVideo/datasets/video-V1/manifest.json"
+  # oa_papers_extra_dirs:
+  #   - "../oa_archive"
   oa_papers_dir: "data/raw/oa_papers"
   public_curves_dir: "data/raw/public_curves"
   scalar_benchmarks_dir: "data/raw/scalar_benchmarks"

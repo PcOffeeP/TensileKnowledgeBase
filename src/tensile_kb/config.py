@@ -6,6 +6,7 @@ import os
 import tempfile
 import tomllib
 from pathlib import Path
+from typing import Literal
 
 import yaml
 
@@ -62,41 +63,40 @@ def _allowed_temp_roots() -> tuple[Path, ...]:
     return tuple(roots)
 
 
+ArtifactKind = Literal["db", "normalized_channels", "index", "report", "results"]
+
+
+def assert_writable_artifact_path(
+    target: Path, *, kind: ArtifactKind = "db", project_root: Path | None = None
+) -> Path:
+    root = (project_root or find_project_root()).expanduser().resolve()
+    absolute = target.expanduser().absolute()
+    resolved = absolute.resolve()
+    protected = [
+        root.parent / "TensileAgent-Finetune", root.parent / "BlenderTensileVideo",
+        *load_external_sources(root).values(), *load_extra_oa_paper_dirs(root),
+    ]
+    for source in protected:
+        if not source.is_relative_to(root) and root.parent in source.parents:
+            source = root.parent / source.relative_to(root.parent).parts[0]
+        if resolved.is_relative_to(source.resolve()):
+            raise PermissionError(f"Read-only source: {source}")
+    if kind not in {"db", "normalized_channels", "index", "report", "results"}:
+        raise ValueError(f"Unknown artifact kind: {kind}")
+    if absolute.is_relative_to(root) or resolved.is_relative_to(root):
+        allowed = root / ("docs/results" if kind == "results" else "var")
+        if allowed not in resolved.parents:
+            raise PermissionError(f"{kind} artifacts must reside under {allowed}")
+    elif not any(tmp in resolved.parents for tmp in _allowed_temp_roots()):
+        raise PermissionError(f"Outside project and temporary directories: {resolved}")
+    return resolved
+
+
 def assert_writable_db_path(db_path: Path, project_root: Path | None = None) -> Path:
-    """强制校验写库路径仅允许落在本项目根目录内或系统临时目录（严防跨目录污染相邻只读仓库）."""
-    root = (project_root or find_project_root()).expanduser().resolve()
-    resolved = db_path.expanduser().resolve()
-
-    # 显式拦截任何落入本项目外部只读源或其父级相邻仓库的路径
-    for src_path in load_external_sources(root).values():
-        src_resolved = src_path.expanduser().resolve()
-        if not src_resolved.is_relative_to(root):
-            # 若外部源位于同级工作区（如 ../BlenderTensileVideo/...），锁定整个相邻仓库根
-            guard_root = src_resolved
-            if root.parent in src_resolved.parents:
-                rel_parts = src_resolved.relative_to(root.parent).parts
-                if rel_parts:
-                    guard_root = (root.parent / rel_parts[0]).resolve()
-            if resolved == guard_root or resolved.is_relative_to(guard_root):
-                raise PermissionError(
-                    f"拒绝写入外部只读源或相邻仓库路径: {resolved} (受保护根: {guard_root})"
-                )
-
-    if resolved.is_relative_to(root):
-        return resolved
-    if any(resolved.is_relative_to(tmp_root) for tmp_root in _allowed_temp_roots()):
-        return resolved
-
-    raise PermissionError(
-        f"拒绝向本项目与系统临时目录之外写入 SQLite 数据库: {resolved} (项目根: {root})"
-    )
+    return assert_writable_artifact_path(db_path, kind="db", project_root=project_root)
 
 
-def load_external_sources(project_root: Path | None = None) -> dict[str, Path]:
-    """加载外部数据源路径映射（优先读取 gitignored 的 config/sources.local.yaml）."""
-    root = (project_root or find_project_root()).expanduser().resolve()
-    merged = dict(DEFAULT_EXTERNAL_SOURCES)
-
+def _source_config(root: Path) -> dict:
     cfg_rel = os.environ.get("TKB_SOURCES_CONFIG", "config/sources.local.yaml")
     cfg_path = Path(cfg_rel).expanduser()
     if not cfg_path.is_absolute():
@@ -113,13 +113,26 @@ def load_external_sources(project_root: Path | None = None) -> dict[str, Path]:
             ext = {}
         if not isinstance(ext, dict):
             raise ValueError(f"`external_sources` 字段必须为键值映射: {cfg_path}")
-        for k, v in ext.items():
-            if not isinstance(v, str) or not v.strip():
-                raise ValueError(f"`external_sources.{k}` 必须为非空路径字符串: {cfg_path}")
-            merged[str(k)] = v.strip()
+        return ext
+    return {}
 
-    resolved: dict[str, Path] = {}
-    for key, path_str in merged.items():
-        p = Path(path_str).expanduser()
-        resolved[key] = p.resolve() if p.is_absolute() else (root / p).resolve()
-    return resolved
+
+def load_external_sources(project_root: Path | None = None) -> dict[str, Path]:
+    root = (project_root or find_project_root()).expanduser().resolve()
+    merged = dict(DEFAULT_EXTERNAL_SOURCES)
+    for key, value in _source_config(root).items():
+        if key == "oa_papers_extra_dirs":
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"external_sources.{key} must be a non-empty path")
+        merged[key] = value.strip()
+    return {key: (root / Path(value).expanduser()).resolve() for key, value in merged.items()}
+
+
+def load_extra_oa_paper_dirs(project_root: Path | None = None) -> list[Path]:
+    root = (project_root or find_project_root()).expanduser().resolve()
+    raw = _source_config(root).get("oa_papers_extra_dirs")
+    paths = [] if raw is None else raw
+    if not isinstance(paths, list) or any(not isinstance(p, str) or not p.strip() for p in paths):
+        raise ValueError("oa_papers_extra_dirs must be a list of non-empty paths")
+    return [(root / Path(p.strip()).expanduser()).resolve() for p in paths]

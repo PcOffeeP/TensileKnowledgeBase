@@ -5,12 +5,19 @@ from __future__ import annotations
 import csv
 import importlib.util
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
-from tensile_kb.config import find_project_root, load_external_sources, resolve_db_path
+from tensile_kb.audit import AuditCheck, run_audit
+from tensile_kb.config import (
+    find_project_root,
+    load_external_sources,
+    load_extra_oa_paper_dirs,
+    resolve_db_path,
+)
 from tensile_kb.db.connection import SCHEMA_VERSION, init_database, list_table_counts
 
 app = typer.Typer(
@@ -102,6 +109,10 @@ def cmd_doctor(
         else:
             source_report[key] = f"{p} -> 尚未就绪（Stage 1/2 按需放入）"
 
+    extra = load_extra_oa_paper_dirs(root)
+    if extra:
+        source_report["oa_papers_extra_dirs"] = "; ".join(f"{p} ({'available' if p.is_dir() else 'missing'})" for p in extra)
+
     optional_pkgs = {
         "curves (numpy/scipy/openpyxl)": all(
             importlib.util.find_spec(m) is not None for m in ("numpy", "scipy", "openpyxl")
@@ -142,7 +153,35 @@ def cmd_doctor(
         typer.echo(f"  - {k}: {desc}")
     typer.echo("\n[按阶段可选依赖组]")
     for grp, installed in optional_pkgs.items():
-        typer.echo(f"  - {grp}: {'已安装' if installed else '未安装（进入对应阶段时 uv sync --extra 安装）'}")
+        typer.echo(
+            f"  - {grp}: {'已安装' if installed else '未安装（进入对应阶段时 uv sync --extra 安装）'}"
+        )
+
+
+@app.command("audit")
+def cmd_audit(
+    db: Annotated[Path | None, typer.Option("--db")] = None,
+    strict: Annotated[bool, typer.Option("--strict")] = False,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Read-only integrity and compliance checks."""
+    target = db.expanduser().resolve() if db else resolve_db_path()
+    report = run_audit(target)
+    if strict:
+        report.checks.append(
+            AuditCheck(
+                "results_readable", not report.unreadable_files, ", ".join(report.unreadable_files)
+            )
+        )
+    if as_json:
+        typer.echo(json.dumps({"passed": report.passed, **asdict(report)}, ensure_ascii=False))
+    else:
+        for check in report.checks:
+            typer.echo(
+                f"[{'PASS' if check.passed else 'FAIL'}] {check.name} {check.detail}".rstrip()
+            )
+    if not report.passed:
+        raise typer.Exit(1)
 
 
 def main() -> None:
