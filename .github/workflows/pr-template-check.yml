@@ -37,6 +37,18 @@ jobs:
               "## 准入检查实测结果",
               "## 重点审查与风险提示",
           ]
+          required_markers_by_section = {
+              "## 准入检查实测结果": [
+                  "uv run --extra dev pytest",
+                  "uv run tkb init-db",
+                  "uv run tkb doctor",
+              ],
+              "## 重点审查与风险提示": [
+                  "涉及范围",
+                  "需要重点核对的点",
+                  "已知边界 / 待后续跟进",
+              ],
+          }
           placeholder_tokens = [
               "<commit hash / 简述>",
           ]
@@ -47,6 +59,7 @@ jobs:
           missing = []
           empty = []
           unfilled = []
+          missing_markers = {}
 
           for heading in required_sections:
               pattern = rf"(?m)^{re.escape(heading)}\s*$"
@@ -68,6 +81,14 @@ jobs:
                   empty.append(heading)
                   continue
 
+              absent = [
+                  marker
+                  for marker in required_markers_by_section.get(heading, [])
+                  if marker not in cleaned
+              ]
+              if absent:
+                  missing_markers[heading] = absent
+
               has_unfilled_label = False
               for idx, ln in enumerate(lines):
                   m = blank_label_re.match(ln)
@@ -83,13 +104,15 @@ jobs:
               if any(tok in cleaned for tok in placeholder_tokens) or has_unfilled_label:
                   unfilled.append(heading)
 
-          if missing or empty or unfilled:
+          if missing or empty or unfilled or missing_markers:
               if missing:
                   print(f"❌ PR 正文缺少必需章节: {missing}")
               if empty:
                   print(f"❌ PR 正文以下章节内容为空（请填写实际内容，不要只留模板注释或空白标签）: {empty}")
               if unfilled:
                   print(f"❌ PR 正文以下章节仍包含未填写的模板条目或占位符: {unfilled}")
+              if missing_markers:
+                  print(f"❌ PR 正文以下章节缺少必需核对条目: {missing_markers}")
               sys.exit(1)
 
           print("✅ PR 正文模板章节完整且已填写。")

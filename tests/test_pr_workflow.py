@@ -47,7 +47,8 @@ def _setup_temp_repo(tmp_path: Path) -> tuple[Path, Path]:
     _run(["git", "remote", "add", "origin", str(origin_dir)], cwd=main_dir)
 
     (main_dir / ".gitignore").write_text(
-        ".venv/\n.pytest_cache/\n__pycache__/\n*.pyc\nvar/\ndata/raw/\nconfig/sources.local.yaml\n.env\n",
+        ".venv/\n.pytest_cache/\n__pycache__/\n*.pyc\n"
+        "var/\ndata/raw/\nconfig/sources.local.yaml\n.env\n",
         encoding="utf-8",
     )
     scripts_dir = main_dir / "scripts"
@@ -126,12 +127,95 @@ def test_sync_and_clean_skips_merged_worktree_with_gitignored_local_data(tmp_pat
     assert "work/db-demo" in branches
 
 
+def test_sync_and_clean_skips_untracked_file_when_show_untracked_is_no(tmp_path: Path) -> None:
+    origin_dir, main_dir = _setup_temp_repo(tmp_path)
+    _run(["git", "config", "status.showUntrackedFiles", "no"], cwd=main_dir)
+
+    wt_dir = tmp_path / "wt-untracked"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_dir), "-b", "work/untracked", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_dir / "change.txt").write_text("ok\n", encoding="utf-8")
+    _run(["git", "add", "change.txt"], cwd=wt_dir)
+    _run(["git", "commit", "-m", "feat: change"], cwd=wt_dir)
+    _run(["git", "push", "-u", "origin", "work/untracked"], cwd=wt_dir)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/untracked")
+
+    # 留下未跟踪且未被忽略的本地结果文件
+    results_file = wt_dir / "results.txt"
+    results_file.write_text("important-results\n", encoding="utf-8")
+
+    res = _run(["bash", "scripts/sync_and_clean.sh"], cwd=main_dir)
+    assert res.returncode == 0
+    assert "跳过含未提交改动或未跟踪文件的工作区" in res.stdout
+    assert results_file.exists()
+    assert results_file.read_text(encoding="utf-8") == "important-results\n"
+
+
+def test_sync_and_clean_skips_assume_unchanged_modified_file(tmp_path: Path) -> None:
+    origin_dir, main_dir = _setup_temp_repo(tmp_path)
+    wt_dir = tmp_path / "wt-assume"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_dir), "-b", "work/assume", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_dir / "note.txt").write_text("ok\n", encoding="utf-8")
+    _run(["git", "add", "note.txt"], cwd=wt_dir)
+    _run(["git", "commit", "-m", "feat: note"], cwd=wt_dir)
+    _run(["git", "push", "-u", "origin", "work/assume"], cwd=wt_dir)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/assume")
+
+    # 对已跟踪文件设置 assume-unchanged 并修改，普通 git status 不可见
+    _run(["git", "update-index", "--assume-unchanged", "README.md"], cwd=wt_dir)
+    (wt_dir / "README.md").write_text("hidden-local-edit\n", encoding="utf-8")
+
+    res = _run(["bash", "scripts/sync_and_clean.sh"], cwd=main_dir)
+    assert res.returncode == 0
+    assert "assume-unchanged/skip-worktree" in res.stdout
+    assert (wt_dir / "README.md").read_text(encoding="utf-8") == "hidden-local-edit\n"
+
+
+def test_sync_and_clean_preserves_ignored_file_on_main_ff_collision(tmp_path: Path) -> None:
+    origin_dir, main_dir = _setup_temp_repo(tmp_path)
+    exclude_file = main_dir / ".git" / "info" / "exclude"
+    exclude_file.write_text("docs/results.md\n", encoding="utf-8")
+    local_results = main_dir / "docs" / "results.md"
+    local_results.parent.mkdir(parents=True)
+    local_results.write_text("local-untracked-ignored-data\n", encoding="utf-8")
+
+    # 远端 main 新增并跟踪同名文件 docs/results.md
+    remote_clone = tmp_path / "remote-pusher"
+    _run(["git", "clone", str(origin_dir), str(remote_clone)], cwd=tmp_path)
+    _run(["git", "checkout", "main"], cwd=remote_clone)
+    remote_doc = remote_clone / "docs" / "results.md"
+    remote_doc.parent.mkdir(parents=True)
+    remote_doc.write_text("remote-tracked-content\n", encoding="utf-8")
+    _run(["git", "add", "docs/results.md"], cwd=remote_clone)
+    _run(["git", "commit", "-m", "docs: add results"], cwd=remote_clone)
+    _run(["git", "push", "origin", "main"], cwd=remote_clone)
+
+    res = _run(["bash", "scripts/sync_and_clean.sh"], cwd=main_dir)
+    assert res.returncode == 0
+    assert "fast-forward 受阻，已保留本地文件" in res.stdout
+    assert local_results.read_text(encoding="utf-8") == "local-untracked-ignored-data\n"
+
+
 def test_sync_and_clean_never_prunes_moved_unrepaired_worktree(tmp_path: Path) -> None:
     _, main_dir = _setup_temp_repo(tmp_path)
     other_wt = tmp_path / "wt-moved-src"
     moved_wt = tmp_path / "wt-moved-dst"
     _run(
-        ["git", "worktree", "add", "--no-track", str(other_wt), "-b", "feat/manual-branch", "origin/main"],
+        [
+            "git",
+            "worktree",
+            "add",
+            "--no-track",
+            str(other_wt),
+            "-b",
+            "feat/manual-branch",
+            "origin/main",
+        ],
         cwd=main_dir,
     )
     # 制造暂存区内容与工作树不同的状态，然后手动 mv 目录但暂未执行 git worktree repair
@@ -165,7 +249,7 @@ def _run_pr_template_script(pr_body: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_pr_template_check_accepts_complete_body_and_rejects_blank_labels() -> None:
+def test_pr_template_check_enforces_sections_labels_and_required_markers() -> None:
     valid_body = """## 一句话总结
 
 新增流程守卫与回归测试。
@@ -176,7 +260,7 @@ def test_pr_template_check_accepts_complete_body_and_rejects_blank_labels() -> N
 
 ## 准入检查实测结果
 
-- `uv run --extra dev pytest`：8 passed
+- `uv run --extra dev pytest`：12 passed
 - `uv run tkb init-db` & `uv run tkb doctor`：通过
 - 其他项目专属检查：
   - `bash -n scripts/sync_and_clean.sh` 通过
@@ -215,6 +299,29 @@ def test_pr_template_check_accepts_complete_body_and_rejects_blank_labels() -> N
     assert fail_blank.returncode != 0
     assert "准入检查实测结果" in fail_blank.stdout
 
+    # 删掉 init-db / doctor 必需条目应失败
+    dropped_check_item = """## 一句话总结
+
+填了总结。
+
+## 提交步骤清单
+
+- [x] Step 1: `abc1234` 提交
+
+## 准入检查实测结果
+
+- `uv run --extra dev pytest`：12 passed
+
+## 重点审查与风险提示
+
+- **涉及范围**：脚本
+- **需要重点核对的点**：无
+- **已知边界 / 待后续跟进**：无
+"""
+    fail_dropped = _run_pr_template_script(dropped_check_item)
+    assert fail_dropped.returncode != 0
+    assert "缺少必需核对条目" in fail_dropped.stdout
+
     # 缺少「重点审查与风险提示」应失败
     missing_risk = """## 一句话总结
 
@@ -226,7 +333,8 @@ def test_pr_template_check_accepts_complete_body_and_rejects_blank_labels() -> N
 
 ## 准入检查实测结果
 
-- `uv run --extra dev pytest`：8 passed
+- `uv run --extra dev pytest`：12 passed
+- `uv run tkb init-db` & `uv run tkb doctor`：通过
 """
     fail_missing = _run_pr_template_script(missing_risk)
     assert fail_missing.returncode != 0

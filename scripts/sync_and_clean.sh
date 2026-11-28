@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # 同步主线并安全清理已通过 Merge Commit 合并的 work/* worktree 与本地分支。
 #
-# 五重安全锁（全部满足才会清理，否则自动跳过）：
+# 六重安全锁（全部满足才会清理，否则自动跳过）：
 #   1. 仅处理 work/* 分支（绝不触碰主线或其他分支）
 #   2. 该分支尖端 SHA 必须确已作为某个合并提交的第 2 父提交（^2）进入
 #      origin/main 的一阶历史（杜绝误删刚从主线切出的新分支！）
-#   3. 对应 worktree 必须完全干净（无未提交修改、无未跟踪文件）且未被 lock
+#   3. 对应 worktree 必须完全干净（强制 --untracked-files=all，且无 assume-unchanged/skip-worktree 隐藏标记）且未被 lock
 #   4. 对应 worktree 不得包含除白名单可重建缓存外的被忽略本地数据（如 var/、data/raw/、.env、config/sources.local.yaml）
 #   5. 绝不删除当前命令运行所在的 worktree，且绝不自动执行仓库级 git worktree prune
+#   6. 同步主工作区时采用 merge --ff-only --no-overwrite-ignore，避免远端同名文件静默覆盖本地被忽略文件
 #
 # 注意：本脚本按 Create a merge commit 合并策略判定“已合并”。
 # 若某分支曾被手动 Squash / Rebase 合并，本脚本会保守跳过，需人工确认后 git branch -D。
@@ -88,6 +89,33 @@ check_protected_ignored() {
   return 0
 }
 
+# 检测设置了 assume-unchanged（git ls-files -v 小写前缀）或 skip-worktree（S 前缀）的索引项
+HIDDEN_INDEX_ENTRIES=()
+check_hidden_index_flags() {
+  local wt="$1"
+  HIDDEN_INDEX_ENTRIES=()
+  local tmp_idx
+  tmp_idx="$(mktemp)"
+  if ! git -C "$wt" ls-files -v -z > "$tmp_idx"; then
+    rm -f "$tmp_idx"
+    return 2
+  fi
+  local entry=""
+  while IFS= read -r -d '' entry; do
+    [ -z "$entry" ] && continue
+    case "$entry" in
+      [abcdefghijklmnopqrstuvwxyz]\ *|S\ *)
+        HIDDEN_INDEX_ENTRIES+=("${entry#??}")
+        ;;
+    esac
+  done < "$tmp_idx"
+  rm -f "$tmp_idx"
+  if [ "${#HIDDEN_INDEX_ENTRIES[@]}" -gt 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
 MAIN_WT=""
 WORK_WT_PATHS=()
 WORK_WT_BRANCHES=()
@@ -130,17 +158,27 @@ done < <(git worktree list --porcelain; echo "")
 
 echo "==> 2/4 同步主工作区 (${MAIN_BRANCH})..."
 if [ -n "$MAIN_WT" ] && [ -d "$MAIN_WT" ]; then
-  if [ -z "$(git -C "$MAIN_WT" status --porcelain)" ]; then
-    if $DRY_RUN; then
-      echo "  [dry-run] 将同步主工作区: git -C \"$MAIN_WT\" pull --ff-only ${REMOTE} ${MAIN_BRANCH}"
-    else
-      git -C "$MAIN_WT" pull --ff-only "$REMOTE" "$MAIN_BRANCH"
-    fi
+  if ! main_status="$(git -C "$MAIN_WT" status --porcelain --untracked-files=all)"; then
+    echo "  ⚠️ 无法读取主工作区状态，保守跳过同步: $MAIN_WT"
+  elif [ -n "$main_status" ]; then
+    echo "  ⚠️ 跳过主工作区同步（存在未提交改动或未跟踪文件）: $MAIN_WT"
   else
-    echo "  ⚠️ 跳过主工作区同步（存在未提交改动）: $MAIN_WT"
+    main_hidden_rc=0
+    check_hidden_index_flags "$MAIN_WT" || main_hidden_rc=$?
+    if [ "$main_hidden_rc" -eq 1 ]; then
+      echo "  ⚠️ 跳过主工作区同步（存在 assume-unchanged/skip-worktree 隐藏标记: ${HIDDEN_INDEX_ENTRIES[*]}）: $MAIN_WT"
+    elif [ "$main_hidden_rc" -ne 0 ]; then
+      echo "  ⚠️ 无法检测主工作区索引标记，保守跳过同步: $MAIN_WT"
+    elif $DRY_RUN; then
+      echo "  [dry-run] 将同步主工作区: git -C \"$MAIN_WT\" merge --ff-only --no-overwrite-ignore ${MAIN_REF}"
+    else
+      if ! git -C "$MAIN_WT" merge --ff-only --no-overwrite-ignore "$MAIN_REF"; then
+        echo "  ⚠️ 跳过主工作区同步（fast-forward 受阻，已保留本地文件）: $MAIN_WT"
+      fi
+    fi
   fi
 else
-  echo "  ℹ️ 未检测到检出 ${MAIN_BRANCH} 的工作区，跳过 pull。"
+  echo "  ℹ️ 未检测到检出 ${MAIN_BRANCH} 的工作区，跳过同步。"
 fi
 
 echo "==> 3/4 扫描并安全清理已合并的 work/* worktree..."
@@ -179,14 +217,26 @@ if [ "${#WORK_WT_PATHS[@]}" -gt 0 ]; then
       continue
     fi
 
-    if ! status_out="$(git -C "$p" status --porcelain)"; then
+    if ! status_out="$(git -C "$p" status --porcelain --untracked-files=all)"; then
       echo "  ⚠️ 无法读取工作区状态，保守跳过: $b ($p)"
       skipped_wt_count=$((skipped_wt_count + 1))
       continue
     fi
 
     if [ -n "$status_out" ]; then
-      echo "  ⏭️ 跳过含未提交改动的工作区: $b ($p)"
+      echo "  ⏭️ 跳过含未提交改动或未跟踪文件的工作区: $b ($p)"
+      skipped_wt_count=$((skipped_wt_count + 1))
+      continue
+    fi
+
+    hidden_rc=0
+    check_hidden_index_flags "$p" || hidden_rc=$?
+    if [ "$hidden_rc" -eq 1 ]; then
+      echo "  ⏭️ 跳过含 assume-unchanged/skip-worktree 隐藏标记的工作区 (${HIDDEN_INDEX_ENTRIES[*]}): $b ($p)"
+      skipped_wt_count=$((skipped_wt_count + 1))
+      continue
+    elif [ "$hidden_rc" -ne 0 ]; then
+      echo "  ⚠️ 无法检测索引隐藏标记，保守跳过: $b ($p)"
       skipped_wt_count=$((skipped_wt_count + 1))
       continue
     fi
@@ -207,7 +257,7 @@ if [ "${#WORK_WT_PATHS[@]}" -gt 0 ]; then
       echo "  [dry-run] 将删除已合并且干净的 worktree: $p ($b)"
       PLANNED_REMOVED_BRANCHES+="${b}"$'\n'
     else
-      if git worktree remove "$p"; then
+      if git -c status.showUntrackedFiles=all worktree remove "$p"; then
         echo "  🧹 已删除 worktree: $p ($b)"
       else
         echo "  ⚠️ 删除 worktree 失败，已跳过: $p ($b)"
