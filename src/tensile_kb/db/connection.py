@@ -2,23 +2,21 @@
 
 from __future__ import annotations
 
-import os
+import hashlib
 import re
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
 
 from tensile_kb.config import assert_writable_db_path
 
 SCHEMA_VERSION = "0001_initial_core"
-_SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _quote_identifier(name: str) -> str:
-    if not _SAFE_IDENT_RE.match(name):
-        raise ValueError(f"非法的 SQLite 表标识符: {name!r}")
     return '"' + name.replace('"', '""') + '"'
 
 
@@ -28,7 +26,13 @@ def connect_sqlite(db_path: Path, *, readonly: bool = False) -> sqlite3.Connecti
         resolved = db_path.expanduser().resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"SQLite 数据库文件不存在: {resolved}")
-        query = "mode=ro" if os.access(resolved.parent, os.W_OK) else "mode=ro&immutable=1"
+        # Immutable avoids creating sidecars on a checkpointed WAL database.
+        wal = Path(f"{resolved}-wal")
+        query = "mode=ro&immutable=1"
+        if wal.exists() and wal.stat().st_size:
+            if not Path(f"{resolved}-shm").is_file():
+                raise RuntimeError("Cannot inspect uncheckpointed WAL without shared memory")
+            query = "mode=ro"
         uri = f"{resolved.as_uri()}?{query}"
         conn = sqlite3.connect(uri, uri=True)
         conn.row_factory = sqlite3.Row
@@ -61,25 +65,106 @@ def sqlite_session(db_path: Path, *, readonly: bool = False) -> Iterator[sqlite3
 
 
 def load_schema_sql() -> str:
-    """读取包内 schema.sql 文本."""
-    return resources.files("tensile_kb.db").joinpath("schema.sql").read_text(encoding="utf-8")
+    return resources.files("tensile_kb.db.migrations").joinpath(f"{SCHEMA_VERSION}.sql").read_text("utf-8")
 
 
-def init_database(db_path: Path) -> list[str]:
-    """幂等执行 SQLite 主库建表并记录迁移版本，返回全部已建表名（12 张业务表 + schema_migrations）."""
-    ddl = load_schema_sql()
-    with sqlite_session(db_path, readonly=False) as conn:
-        conn.executescript(ddl)
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version_id) VALUES (?);",
-            (SCHEMA_VERSION,),
-        )
-        rows = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
-            "ORDER BY name;"
-        ).fetchall()
-    return [str(r["name"]) for r in rows]
+def migration_scripts(directory: Path | None = None) -> dict[str, bytes]:
+    root = directory or resources.files("tensile_kb.db.migrations")
+    scripts = {
+        file.name[:-4]: file.read_bytes()
+        for file in sorted(root.iterdir(), key=lambda f: f.name)
+        if file.is_file() and re.fullmatch(r"[0-9]{4}_.+\.sql", file.name)
+    }
+    if next(iter(scripts), None) != SCHEMA_VERSION:
+        raise RuntimeError("Missing baseline migration")
+    return scripts
+
+
+def verify_history(conn: sqlite3.Connection, scripts: dict[str, bytes]) -> int:
+    applied = conn.execute(
+        "SELECT version_id, ddl_sha256 FROM schema_migrations ORDER BY version_id"
+    ).fetchall()
+    if not applied or [row[0] for row in applied] != list(scripts)[: len(applied)]:
+        raise RuntimeError("Missing baseline or inconsistent migration sequence")
+    for version, checksum in applied:
+        if hashlib.sha256(scripts[version]).hexdigest() != checksum:
+            raise RuntimeError(f"Migration checksum mismatch: {version}")
+    return len(applied)
+
+
+def _apply(conn: sqlite3.Connection, version: str, script: bytes) -> None:
+    # executescript would implicitly commit our transaction. Use SQLite's
+    # statement parser so trigger bodies and quoted semicolons remain intact.
+    pending = ""
+    for part in re.findall(r"[^;]*;|[^;]+$", script.decode("utf-8")):
+        pending += part
+        if sqlite3.complete_statement(pending):
+            conn.execute(pending)
+            pending = ""
+    if pending.strip():
+        conn.execute(pending)
+    conn.execute(
+        "INSERT INTO schema_migrations(version_id, ddl_sha256) VALUES (?, ?)",
+        (version, hashlib.sha256(script).hexdigest()),
+    )
+
+
+def init_database(db_path: Path, *, migrations_dir: Path | None = None) -> list[str]:
+    scripts = migration_scripts(migrations_dir)
+    db_path = assert_writable_db_path(db_path)
+    tables_query = "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name"
+    with sqlite_session(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        tables = [r[0] for r in conn.execute(tables_query)]
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(schema_migrations)")}
+
+        def has_data():
+            return any(
+                conn.execute(f"SELECT 1 FROM {_quote_identifier(t)} LIMIT 1").fetchone()
+                for t in tables
+                if t != "schema_migrations"
+            )
+
+        start = 0
+        legacy = bool(columns) and "ddl_sha256" not in columns
+        if legacy:
+            if has_data():
+                raise RuntimeError("Non-empty legacy database: manual backup/migration required")
+            # Rebuild under the write lock. SQLite checkpoints and removes
+            # its own WAL/SHM on close; never unlink sidecars of a live DB.
+            for (view,) in conn.execute(
+                "SELECT name FROM sqlite_schema WHERE type='view'"
+            ).fetchall():
+                conn.execute(f"DROP VIEW {_quote_identifier(view)}")
+            for table in reversed(tables):
+                conn.execute(f"DROP TABLE {_quote_identifier(table)}")
+        elif columns:
+            start = verify_history(conn, scripts)
+        elif tables:
+            raise RuntimeError("Missing baseline: manual migration required")
+
+        if 0 < start < len(scripts) and has_data():
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+            backup = assert_writable_db_path(Path(f"{db_path}.bak.{stamp}"))
+            backup.touch(exist_ok=False)
+            with (
+                closing(sqlite3.connect(backup)) as dest,
+                sqlite_session(db_path, readonly=True) as src,
+            ):
+                src.backup(dest)
+
+        for index, (version, script) in enumerate(list(scripts.items())[start:], start):
+            if index != start:
+                conn.execute("BEGIN IMMEDIATE")
+                # Another initializer may have advanced the ledger between commits.
+                if verify_history(conn, scripts) > index:
+                    conn.commit()
+                    continue
+            _apply(conn, version, script)
+            conn.commit()
+            if legacy and index == 0:
+                conn.execute("VACUUM")  # rebuild the file without unlinking a live database
+        return [r[0] for r in conn.execute(tables_query)]
 
 
 def list_table_counts(db_path: Path) -> dict[str, int]:

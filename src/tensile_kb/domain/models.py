@@ -218,17 +218,19 @@ class CurveRecordContract(ContractBase):
     stress_convention: StressConvention
     strain_method: StrainMethod
     slope_is_apparent_crosshead: bool = False
-    normalized_channels_path: str | None = None
+    normalized_channels_path: str | None = Field(default=None, min_length=1)
+    normalized_channels_sha256: str | None = Field(default=None, pattern=SHA256_HEX_PATTERN)
+    slope_point_count: int | None = Field(default=None, ge=2)
     linear_slope_mpa: float | None = None
     linear_r2: float | None = Field(default=None, ge=0.0, le=1.0)
     slope_strain_range: tuple[float, float] | None = None
     peak_stress_mpa: float | None = None
     strain_at_peak: float | None = None
-    load_drop_count: int = Field(default=0, ge=0)
+    load_drop_count: int | None = Field(default=None, ge=0)
     max_drop_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     extractor_version: str = Field(min_length=1)
     feature_params: dict[str, Any] = Field(default_factory=dict)
-    rule_status: CurveRuleStatus = CurveRuleStatus.VERIFIED_EMPIRICAL
+    rule_status: CurveRuleStatus = CurveRuleStatus.EXTRACTED_DESCRIPTIVE
 
     @model_validator(mode="after")
     def _guard_curve_modality_and_mechanics_semantics(self) -> CurveRecordContract:
@@ -267,6 +269,14 @@ class CurveRecordContract(ContractBase):
             raise ValueError(
                 "dic_2d 或 extensometer 标距应变通道不应标记 slope_is_apparent_crosshead=True"
             )
+        if (self.normalized_channels_path is None) != (self.normalized_channels_sha256 is None):
+            raise ValueError("normalized_channels_path and normalized_channels_sha256 must be paired")
+        if self.linear_slope_mpa is not None and None in (
+            self.linear_r2, self.slope_strain_range, self.slope_point_count, self.normalized_channels_path
+        ):
+            raise ValueError("linear_slope_mpa requires fit context and normalized channels")
+        if self.max_drop_ratio is not None and not self.load_drop_count:
+            raise ValueError("max_drop_ratio requires positive load_drop_count")
         return self
 
 
@@ -280,6 +290,7 @@ class ScalarBenchmarkContract(ContractBase):
     source_row_id: str = Field(min_length=1)
     material_class: str = Field(min_length=1)
     material_grade: str | None = None
+    raw_row: dict[str, Any] = Field(min_length=1)
     process_params: dict[str, Any] = Field(min_length=1)
     reported_metrics: dict[str, Any] = Field(min_length=1)
     source_doi: str | None = None
@@ -299,6 +310,7 @@ class ValidityReviewContract(ContractBase):
     review_id: str = Field(min_length=1)
     record_id: str = Field(min_length=1)
     entry_kind: ValidityEntryKind
+    rule_version: str | None = None
     flag_code: str | None = None
     human_verdict: HumanVerdict | None = None
     reviewer: str | None = None
@@ -312,14 +324,28 @@ class ValidityReviewContract(ContractBase):
                 raise ValueError("auto_flag 记录必须提供具体的 flag_code")
             if self.human_verdict is not None:
                 raise ValueError("自动化复核标记严禁直接填写 human_verdict（防一刀切判废）")
+            if not self.rule_version:
+                raise ValueError("auto_flag requires rule_version")
         elif self.entry_kind == ValidityEntryKind.HUMAN_VERDICT and (
-            self.human_verdict is None or not self.reviewer
+            self.human_verdict is None or not self.reviewer or self.rule_version is not None
         ):
             raise ValueError("human_verdict 记录必须同时提供人工结论与 reviewer 身份")
         return self
 
 
-class KnowledgeSourceContract(ContractBase):
+class ReviewedSourceContract(ContractBase):
+    review_status: ReviewStatus
+    reviewer: str | None = None
+    reviewed_at: str | None = None
+
+    @model_validator(mode="after")
+    def _require_review_metadata(self) -> ReviewedSourceContract:
+        if self.review_status == ReviewStatus.HUMAN_APPROVED and not (self.reviewer and self.reviewed_at):
+            raise ValueError("human_approved requires reviewer and reviewed_at")
+        return self
+
+
+class KnowledgeSourceContract(ReviewedSourceContract):
     """标准条款摘要与开放获取论文来源契约（硬阻断标准全文解析）."""
 
     source_id: str = Field(min_length=1)
@@ -348,10 +374,12 @@ class KnowledgeSourceContract(ContractBase):
             self.doi = self.doi.lower()
             if not self.doi:
                 raise ValueError("规范化后的 DOI 不可为空")
+        if self.fulltext_allowed and not self.license_note:
+            raise ValueError("fulltext_allowed requires license_note")
         return self
 
 
-class StandardSeedEntryContract(ContractBase):
+class StandardSeedEntryContract(ReviewedSourceContract):
     """data/standards/standards_seed.yaml 条目完整性契约."""
 
     source_id: str = Field(min_length=1)
@@ -360,6 +388,7 @@ class StandardSeedEntryContract(ContractBase):
     title: str = Field(min_length=1)
     material_class: str = Field(min_length=1)
     review_status: ReviewStatus
+    year: int = Field(ge=1900, le=2100)
     scope_summary: str = Field(min_length=1)
     validity_notes: str = Field(min_length=1)
 

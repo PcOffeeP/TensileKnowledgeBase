@@ -4,6 +4,7 @@
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version_id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(version_id)) > 0),
+    ddl_sha256 TEXT NOT NULL CHECK (length(ddl_sha256) = 64 AND NOT ddl_sha256 GLOB '*[^0-9a-f]*'),
     applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -172,18 +173,27 @@ CREATE TABLE IF NOT EXISTS curve_records (
     ),
     slope_is_apparent_crosshead INTEGER NOT NULL DEFAULT 0 CHECK (slope_is_apparent_crosshead IN (0, 1)),
     normalized_channels_path TEXT,
+    normalized_channels_sha256 TEXT CHECK (normalized_channels_sha256 IS NULL OR
+        (length(normalized_channels_sha256) = 64 AND NOT normalized_channels_sha256 GLOB '*[^0-9a-f]*')),
+    slope_point_count INTEGER CHECK (slope_point_count IS NULL OR slope_point_count >= 2),
     linear_slope_mpa REAL,
     linear_r2 REAL CHECK (linear_r2 IS NULL OR (linear_r2 >= 0.0 AND linear_r2 <= 1.0)),
     slope_strain_range_json TEXT,
     peak_stress_mpa REAL,
     strain_at_peak REAL,
-    load_drop_count INTEGER NOT NULL DEFAULT 0 CHECK (load_drop_count >= 0),
+    load_drop_count INTEGER CHECK (load_drop_count IS NULL OR load_drop_count >= 0),
     max_drop_ratio REAL CHECK (max_drop_ratio IS NULL OR (max_drop_ratio >= 0.0 AND max_drop_ratio <= 1.0)),
     extractor_version TEXT NOT NULL CHECK (length(trim(extractor_version)) > 0),
     feature_params_json TEXT NOT NULL DEFAULT '{}',
-    rule_status TEXT NOT NULL DEFAULT 'verified_empirical' CHECK (
-        rule_status IN ('verified_empirical', 'rule_framework_pending_data')
+    rule_status TEXT NOT NULL DEFAULT 'extracted_descriptive' CHECK (
+        rule_status IN ('extracted_descriptive', 'verified_empirical', 'rule_framework_pending_data')
     ),
+    CHECK ((normalized_channels_path IS NULL AND normalized_channels_sha256 IS NULL) OR
+           (normalized_channels_path IS NOT NULL AND length(trim(normalized_channels_path)) > 0 AND normalized_channels_sha256 IS NOT NULL)),
+    CHECK (linear_slope_mpa IS NULL OR (linear_r2 IS NOT NULL AND slope_strain_range_json IS NOT NULL
+           AND length(trim(slope_strain_range_json)) > 0 AND slope_point_count IS NOT NULL
+           AND normalized_channels_path IS NOT NULL AND normalized_channels_sha256 IS NOT NULL)),
+    CHECK (max_drop_ratio IS NULL OR (load_drop_count IS NOT NULL AND load_drop_count > 0)),
     FOREIGN KEY (record_id, data_modality, strain_method)
         REFERENCES experiment_records(record_id, data_modality, strain_method) ON DELETE CASCADE,
     CHECK (
@@ -216,6 +226,7 @@ CREATE TABLE IF NOT EXISTS scalar_benchmarks (
     material_class TEXT NOT NULL CHECK (length(trim(material_class)) > 0),
     material_grade TEXT,
     process_params_json TEXT NOT NULL CHECK (length(trim(process_params_json)) > 0),
+    raw_row_json TEXT NOT NULL CHECK (length(trim(raw_row_json)) > 0),
     reported_metrics_json TEXT NOT NULL CHECK (length(trim(reported_metrics_json)) > 0),
     source_doi TEXT CHECK (source_doi IS NULL OR (length(trim(source_doi)) > 0 AND source_doi = lower(trim(source_doi)))),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
@@ -228,24 +239,29 @@ CREATE TABLE IF NOT EXISTS scalar_benchmarks (
 
 CREATE TABLE IF NOT EXISTS validity_reviews (
     review_id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(review_id)) > 0),
-    record_id TEXT NOT NULL REFERENCES experiment_records(record_id) ON DELETE CASCADE,
+    record_id TEXT NOT NULL REFERENCES experiment_records(record_id) ON DELETE RESTRICT,
     entry_kind TEXT NOT NULL CHECK (entry_kind IN ('auto_flag', 'human_verdict')),
     flag_code TEXT,
+    rule_version TEXT,
     human_verdict TEXT CHECK (human_verdict IS NULL OR human_verdict IN ('valid', 'invalid', 'inconclusive')),
     reviewer TEXT,
     rationale TEXT NOT NULL CHECK (length(trim(rationale)) > 0),
     evidence_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     CHECK (
-        (entry_kind = 'auto_flag' AND flag_code IS NOT NULL AND length(trim(flag_code)) > 0 AND human_verdict IS NULL)
+        (entry_kind = 'auto_flag' AND flag_code IS NOT NULL AND length(trim(flag_code)) > 0 AND rule_version IS NOT NULL AND length(trim(rule_version)) > 0 AND human_verdict IS NULL)
         OR (
             entry_kind = 'human_verdict'
+            AND rule_version IS NULL
             AND human_verdict IS NOT NULL
             AND reviewer IS NOT NULL
             AND length(trim(reviewer)) > 0
         )
     )
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_validity_auto_flag
+    ON validity_reviews(record_id, flag_code, rule_version) WHERE entry_kind = 'auto_flag';
 
 CREATE TABLE IF NOT EXISTS knowledge_sources (
     source_id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(source_id)) > 0),
@@ -257,6 +273,8 @@ CREATE TABLE IF NOT EXISTS knowledge_sources (
     year INTEGER CHECK (year IS NULL OR (year >= 1900 AND year <= 2100)),
     license_note TEXT,
     fulltext_allowed INTEGER NOT NULL DEFAULT 0 CHECK (fulltext_allowed IN (0, 1)),
+    reviewer TEXT,
+    reviewed_at TEXT,
     local_rel_path TEXT,
     file_sha256 TEXT CHECK (
         file_sha256 IS NULL
@@ -266,6 +284,9 @@ CREATE TABLE IF NOT EXISTS knowledge_sources (
         review_status IN ('draft_unverified', 'human_approved', 'rejected')
     ),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    CHECK (NOT (review_status = 'human_approved' AND (reviewer IS NULL OR length(trim(reviewer)) = 0
+           OR reviewed_at IS NULL OR length(trim(reviewed_at)) = 0))),
+    CHECK (NOT (fulltext_allowed = 1 AND (license_note IS NULL OR length(trim(license_note)) = 0))),
     UNIQUE (source_id, source_kind),
     UNIQUE (source_id, fulltext_allowed),
     CHECK (NOT (source_kind = 'standard_summary' AND fulltext_allowed = 1)),
