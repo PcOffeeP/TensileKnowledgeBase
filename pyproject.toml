@@ -46,7 +46,8 @@ packages = ["src/tensile_kb"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q --strict-markers"
+markers = ["curves: curve processing", "rag: retrieval", "neo4j: graph integration"]
 
 [tool.ruff]
 line-length = 100

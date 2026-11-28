@@ -166,8 +166,8 @@ def test_sqlite_cross_table_composite_fks_and_checks(tmp_path: Path) -> None:
             INSERT INTO knowledge_sources (source_id, source_kind, title, standard_code, standard_version, fulltext_allowed)
             VALUES ('std_1', 'standard_summary', 'GB/T 228.1', 'GB/T 228.1', '2021', 0);
 
-            INSERT INTO knowledge_sources (source_id, source_kind, title, doi, fulltext_allowed)
-            VALUES ('oa_1', 'oa_paper', 'PEEK FFF Study', '10.3390/polym18060748', 1);
+            INSERT INTO knowledge_sources (source_id, source_kind, title, doi, fulltext_allowed, license_note)
+            VALUES ('oa_1', 'oa_paper', 'PEEK FFF Study', '10.3390/polym18060748', 1, 'test license');
 
             INSERT INTO kg_entities (entity_id, category, canonical_name) VALUES
                 ('ent_grip', 'visual_phenomenon', '夹持根部断裂'),
@@ -318,6 +318,7 @@ def test_pydantic_contracts_cover_all_domain_invariants() -> None:
         batch_id="b1",
         source_row_id="1",
         material_class="高分子",
+        raw_row={"uts_mpa": "88.5"},
         process_params={"nozzle_temp_c": 410},
         reported_metrics={"uts_mpa": 88.5},
         source_doi="10.5281/ZENODO.16815549",
@@ -358,6 +359,79 @@ def test_pydantic_contracts_cover_all_domain_invariants() -> None:
             evidence_locator="frame 100",
             evidence_quote="synthetic observation",
         )
+
+
+def test_curve_contract_requires_fit_provenance():
+    base = {
+        "curve_id": "c",
+        "record_id": "r",
+        "source_file_rel": "x",
+        "file_sha256": "a" * 64,
+        "point_count": 2,
+        "stress_convention": "engineering",
+        "strain_method": "dic_2d",
+        "extractor_version": "1",
+    }
+    curve = CurveRecordContract(**base)
+    assert curve.rule_status == "extracted_descriptive" and curve.load_drop_count is None
+    context = {
+        "linear_r2": 0.9,
+        "slope_strain_range": (0.0, 0.1),
+        "slope_point_count": 2,
+        "normalized_channels_path": "var/curve",
+        "normalized_channels_sha256": "0" * 64,
+    }
+    assert CurveRecordContract(**base, **context, linear_slope_mpa=1).linear_slope_mpa == 1
+    for key in context:
+        with pytest.raises(ValidationError):
+            CurveRecordContract(
+                **base, **{k: v for k, v in context.items() if k != key}, linear_slope_mpa=1
+            )
+    for invalid in [
+        {"normalized_channels_path": " "},
+        {"normalized_channels_sha256": "z" * 64},
+        {"max_drop_ratio": 0},
+        {"max_drop_ratio": 0.1, "load_drop_count": 0},
+    ]:
+        with pytest.raises(ValidationError):
+            CurveRecordContract(**base, **invalid)
+
+
+def test_review_and_license_contracts():
+    review = {"review_id": "1", "record_id": "r", "rationale": "inspect"}
+    for invalid in [
+        {"entry_kind": "auto_flag", "flag_code": "slip", "rule_version": " "},
+        {
+            "entry_kind": "human_verdict",
+            "human_verdict": "valid",
+            "reviewer": "a",
+            "rule_version": "1",
+        },
+    ]:
+        with pytest.raises(ValidationError):
+            ValidityReviewContract(**review, **invalid)
+    source = {"source_id": "s", "source_kind": "oa_paper", "doi": "doi", "title": "t"}
+    for invalid in [
+        {"review_status": "human_approved", "reviewer": "a", "reviewed_at": " "},
+        {"fulltext_allowed": True, "license_note": " "},
+        {"year": 24},
+    ]:
+        with pytest.raises(ValidationError):
+            KnowledgeSourceContract(**source, **invalid)
+    seed = {
+        "source_id": "s",
+        "standard_code": "code",
+        "standard_version": "24",
+        "title": "title",
+        "material_class": "metal",
+        "scope_summary": "scope",
+        "validity_notes": "notes",
+        "review_status": "human_approved",
+    }
+    with pytest.raises(ValidationError):
+        StandardSeedEntryContract(**seed, year=2024)
+    with pytest.raises(ValidationError):
+        StandardSeedEntryContract(**seed, year=24, reviewer="r", reviewed_at="today")
 
 
 def test_five_state_visual_labels_and_real_sibling_csv_compatibility() -> None:
@@ -432,7 +506,7 @@ def test_standards_seed_yaml_full_contract_and_iso527_coverage() -> None:
     seed_path = find_project_root() / "data" / "standards" / "standards_seed.yaml"
     payload = yaml.safe_load(seed_path.read_text(encoding="utf-8"))
     standards = payload["standards"]
-    assert len(standards) >= 9
+    assert [s['year'] for s in standards] == [2021, 2018, 2012, 2014, 2019, 2024, 2022, 2017, 2018]
 
     seen_ids: set[str] = set()
     codes: set[str] = set()
@@ -441,6 +515,7 @@ def test_standards_seed_yaml_full_contract_and_iso527_coverage() -> None:
             source_id=item["source_id"],
             standard_code=item["standard_code"],
             standard_version=str(item["standard_version"]),
+            year=item['year'],
             title=item["title"],
             material_class=item["material_class"],
             review_status=ReviewStatus(item["review_status"]),
