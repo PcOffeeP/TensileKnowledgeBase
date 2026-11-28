@@ -1,0 +1,120 @@
+# 轻量 PR 正文模板检查（独立工作流，仅校验 PR 模板，项目 CI 测试暂置）
+# 监听 edited 仅重跑本轻量检查，后续新增独立 pr-checks.yml 时不会被打断。
+
+name: PR Template Check
+
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: pr-template-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pr-template-check:
+    name: pr-template-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify PR description follows template
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          raw_body = os.environ.get("PR_BODY") or ""
+          body = re.sub(r"<!--.*?-->", "", raw_body, flags=re.DOTALL)
+          required_sections = [
+              "## 一句话总结",
+              "## 提交步骤清单",
+              "## 准入检查实测结果",
+              "## 重点审查与风险提示",
+          ]
+          required_markers_by_section = {
+              "## 准入检查实测结果": [
+                  "uv run --extra dev pytest",
+                  "uv run tkb init-db",
+                  "uv run tkb doctor",
+              ],
+              "## 重点审查与风险提示": [
+                  "涉及范围",
+                  "需要重点核对的点",
+                  "已知边界 / 待后续跟进",
+              ],
+          }
+          placeholder_tokens = [
+              "<commit hash / 简述>",
+          ]
+          blank_label_re = re.compile(
+              r"^(\s*)[-*]\s+(?:\[[\sxX]\]\s+)?(?:\*\*[^*\n]+\*\*|`[^`\n]+`|[^:：\n]+)\s*[:：]\s*$"
+          )
+
+          missing = []
+          empty = []
+          unfilled = []
+          missing_markers = {}
+
+          for heading in required_sections:
+              pattern = rf"(?m)^{re.escape(heading)}\s*$"
+              match = re.search(pattern, body)
+              if not match:
+                  missing.append(heading)
+                  continue
+              start = match.end()
+              next_heading = re.search(r"(?m)^##\s+", body[start:])
+              section = body[start : start + next_heading.start()] if next_heading else body[start:]
+              cleaned = section.strip()
+              if not cleaned:
+                  empty.append(heading)
+                  continue
+
+              lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+              has_content_line = any(not blank_label_re.match(ln) for ln in lines)
+              if not has_content_line:
+                  empty.append(heading)
+                  continue
+
+              absent = [
+                  marker
+                  for marker in required_markers_by_section.get(heading, [])
+                  if marker not in cleaned
+              ]
+              if absent:
+                  missing_markers[heading] = absent
+
+              has_unfilled_label = False
+              for idx, ln in enumerate(lines):
+                  m = blank_label_re.match(ln)
+                  if not m:
+                      continue
+                  indent = len(m.group(1))
+                  next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+                  next_indent = len(next_line) - len(next_line.lstrip(" \t"))
+                  if not next_line or next_indent <= indent:
+                      has_unfilled_label = True
+                      break
+
+              if any(tok in cleaned for tok in placeholder_tokens) or has_unfilled_label:
+                  unfilled.append(heading)
+
+          if missing or empty or unfilled or missing_markers:
+              if missing:
+                  print(f"❌ PR 正文缺少必需章节: {missing}")
+              if empty:
+                  print(f"❌ PR 正文以下章节内容为空（请填写实际内容，不要只留模板注释或空白标签）: {empty}")
+              if unfilled:
+                  print(f"❌ PR 正文以下章节仍包含未填写的模板条目或占位符: {unfilled}")
+              if missing_markers:
+                  print(f"❌ PR 正文以下章节缺少必需核对条目: {missing_markers}")
+              sys.exit(1)
+
+          print("✅ PR 正文模板章节完整且已填写。")
+          PY
