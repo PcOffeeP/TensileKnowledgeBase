@@ -47,11 +47,12 @@ def find_project_root(start: Path | None = None) -> Path:
 
 
 def resolve_db_path(project_root: Path | None = None) -> Path:
-    """解析并规范化 SQLite 主库路径（支持环境变量 TKB_DB_PATH 覆盖）."""
+    """解析 SQLite 主库路径（支持环境变量 TKB_DB_PATH 覆盖，保留符号链接供写路径守卫校验）."""
     root = (project_root or find_project_root()).expanduser().resolve()
     raw = os.environ.get("TKB_DB_PATH", "var/tensile_kb.db")
     p = Path(raw).expanduser()
-    return p.resolve() if p.is_absolute() else (root / p).resolve()
+    raw_abs = p if p.is_absolute() else (root / p)
+    return Path(os.path.normpath(os.path.abspath(raw_abs)))
 
 
 def _allowed_temp_roots() -> tuple[Path, ...]:
@@ -70,7 +71,7 @@ def assert_writable_artifact_path(
     target: Path, *, kind: ArtifactKind = "db", project_root: Path | None = None
 ) -> Path:
     root = (project_root or find_project_root()).expanduser().resolve()
-    absolute = target.expanduser().absolute()
+    absolute = Path(os.path.normpath(os.path.abspath(target.expanduser())))
     resolved = absolute.resolve()
     protected = [
         root.parent / "TensileAgent-Finetune", root.parent / "BlenderTensileVideo",

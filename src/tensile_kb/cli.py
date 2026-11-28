@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import importlib.util
 import json
+import os
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
@@ -35,9 +36,13 @@ def cmd_init_db(
     ] = None,
 ) -> None:
     """幂等初始化 SQLite 唯一事实主库与全部表结构."""
-    target = db_path.expanduser().resolve() if db_path else resolve_db_path()
+    target = (
+        Path(os.path.normpath(os.path.abspath(db_path.expanduser())))
+        if db_path
+        else resolve_db_path()
+    )
     tables = init_database(target)
-    typer.echo(f"[OK] SQLite 主库已就绪: {target}")
+    typer.echo(f"[OK] SQLite 主库已就绪: {target.resolve()}")
     typer.echo(
         f"[OK] Schema 版本: {SCHEMA_VERSION} | 共 {len(tables)} 张表 (12 张业务表 + 1 张迁移表): "
         f"{', '.join(tables)}"

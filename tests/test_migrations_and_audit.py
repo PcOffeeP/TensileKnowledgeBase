@@ -34,8 +34,8 @@ def test_legacy(tmp_path, populated):
             """
             CREATE TABLE schema_migrations(version_id TEXT PRIMARY KEY, applied_at TEXT);
             CREATE TABLE datasets(dataset_id TEXT PRIMARY KEY);
-            CREATE TABLE child_records(
-                record_id TEXT PRIMARY KEY,
+            CREATE TABLE ingest_batches(
+                batch_id TEXT PRIMARY KEY,
                 dataset_id TEXT NOT NULL REFERENCES datasets(dataset_id) ON DELETE RESTRICT
             );
             INSERT INTO schema_migrations VALUES ('0001_initial_core', '2026-11-28T00:00:00Z');
@@ -43,16 +43,63 @@ def test_legacy(tmp_path, populated):
         )
         if populated:
             c.execute("INSERT INTO datasets VALUES ('d1')")
-            c.execute("INSERT INTO child_records VALUES ('r1', 'd1')")
+            c.execute("INSERT INTO ingest_batches VALUES ('b1', 'd1')")
     if populated:
         with pytest.raises(RuntimeError, match="manual"):
             init_database(db)
         with sqlite_session(db, readonly=True) as c:
-            assert c.execute("SELECT record_id FROM child_records").fetchone()[0] == "r1"
+            assert c.execute("SELECT batch_id FROM ingest_batches").fetchone()[0] == "b1"
     else:
         tables = init_database(db)
-        assert "child_records" not in tables
         assert "experiment_records" in tables
+        with sqlite_session(db, readonly=True) as c:
+            cols = {r[1] for r in c.execute("PRAGMA table_info(schema_migrations)")}
+            assert "ddl_sha256" in cols
+
+
+@pytest.mark.parametrize(
+    "setup_sql",
+    [
+        (
+            "CREATE TABLE schema_migrations(version_id TEXT, applied_at TEXT, note TEXT);"
+            "INSERT INTO schema_migrations VALUES ('0001_initial_core', 'now', 'other');"
+        ),
+        (
+            "CREATE TABLE schema_migrations(version_id TEXT, applied_at TEXT);"
+            "INSERT INTO schema_migrations VALUES ('9999_other_app', 'now');"
+        ),
+        (
+            "CREATE TABLE schema_migrations(version_id TEXT, applied_at TEXT);"
+            "CREATE TABLE custom_unknown_table(x INT);"
+        ),
+        (
+            "CREATE TABLE schema_migrations(version_id TEXT, applied_at TEXT);"
+            "CREATE VIEW custom_view AS SELECT 1 AS x;"
+        ),
+    ],
+)
+def test_legacy_unrecognized_db_refused_without_data_loss(tmp_path, setup_sql):
+    db = tmp_path / "foreign.db"
+    with sqlite_session(db) as c:
+        c.executescript(setup_sql)
+    with pytest.raises(RuntimeError, match="Unrecognized"):
+        init_database(db)
+    with sqlite_session(db, readonly=True) as c:
+        objs = {r[0] for r in c.execute("SELECT name FROM sqlite_schema")}
+        assert "schema_migrations" in objs
+
+
+def test_migration_rejects_transaction_control_statements(tmp_path):
+    db = tmp_path / "tx_guard.db"
+    init_database(db)
+    (tmp_path / f"{SCHEMA_VERSION}.sql").write_text(load_schema_sql())
+    (tmp_path / "0002_rollback.sql").write_text("CREATE TABLE extra(x INT); ROLLBACK;")
+    with pytest.raises(RuntimeError, match="transaction control"):
+        init_database(db, migrations_dir=tmp_path)
+    with sqlite_session(db, readonly=True) as c:
+        assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='extra'").fetchone()
+        versions = [r[0] for r in c.execute("SELECT version_id FROM schema_migrations")]
+        assert versions == [SCHEMA_VERSION]
 
 
 def test_backup_and_rollback(tmp_path):
@@ -260,3 +307,54 @@ def test_audit_violations_and_strict_binary(tmp_path, monkeypatch):
         "zero_paired_self_test",
         "zero_unapproved_source_in_approved_kg",
     }
+
+
+def test_audit_detects_forged_standard_chunk_and_windows_forward_slash_leak(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname="tensile-kb"')
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / "var/audit_fk.db"
+    init_database(db)
+    # Bypass PRAGMA foreign_keys using a raw sqlite3 connection to simulate corrupted cross-table row.
+    raw_conn = sqlite3.connect(str(db))
+    try:
+        raw_conn.execute(
+            """INSERT INTO knowledge_sources
+               (source_id, source_kind, title, standard_code, standard_version, fulltext_allowed)
+               VALUES ('std_1', 'standard_summary', 'GB/T 228.1', 'GB/T 228.1', '2021', 0)"""
+        )
+        raw_conn.execute(
+            """INSERT INTO retrieval_chunks
+               (chunk_id, source_id, fulltext_allowed, chunk_index, origin_type, content, content_sha256, chunker_version)
+               VALUES ('chk_forged', 'std_1', 1, 0, 'parsed_text', 'leaked', ?, '0.1.0')""",
+            ("a" * 64,),
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    results = tmp_path / "docs/results"
+    results.mkdir(parents=True)
+    (results / "report.json").write_text(
+        json.dumps({"source": "C:/Users/alice/docs/paper.pdf"}), encoding="utf-8"
+    )
+    runner = CliRunner()
+    res = runner.invoke(app, ["audit", "--json", "--db", str(db)])
+    assert res.exit_code == 1
+    failures = {c["name"] for c in json.loads(res.output)["checks"] if not c["passed"]}
+    assert {"zero_standard_fulltext", "foreign_key_integrity", "results_dir_compliance"} <= failures
+
+
+def test_cli_init_db_rejects_var_symlink_escape_to_temp(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    (root / "var").mkdir(parents=True)
+    (root / "pyproject.toml").write_text('[project]\nname="tensile-kb"\n', encoding="utf-8")
+    escape_target = tmp_path / "escaped.db"
+    symlink_db = root / "var" / "escaped_link.db"
+    symlink_db.symlink_to(escape_target)
+    monkeypatch.chdir(root)
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["init-db", "--db", str(symlink_db)])
+    assert res.exit_code != 0
+    assert isinstance(res.exception, PermissionError)
+    assert not escape_target.exists()

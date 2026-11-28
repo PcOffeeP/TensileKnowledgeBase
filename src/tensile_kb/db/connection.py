@@ -14,6 +14,28 @@ from pathlib import Path
 from tensile_kb.config import assert_writable_db_path
 
 SCHEMA_VERSION = "0001_initial_core"
+_STAGE0_TABLES = frozenset(
+    {
+        "curve_records",
+        "datasets",
+        "eval_runs",
+        "experiment_records",
+        "ingest_batches",
+        "kg_assertions",
+        "kg_entities",
+        "knowledge_sources",
+        "retrieval_chunks",
+        "scalar_benchmarks",
+        "schema_migrations",
+        "validity_reviews",
+        "visual_samples",
+    }
+)
+_LEADING_SQL_TRIVIA_RE = re.compile(r"^(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)+", re.DOTALL)
+_FORBIDDEN_MIGRATION_STMT_RE = re.compile(
+    r"^(?:BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|VACUUM)\b",
+    re.IGNORECASE,
+)
 
 
 def _quote_identifier(name: str) -> str:
@@ -92,6 +114,19 @@ def verify_history(conn: sqlite3.Connection, scripts: dict[str, bytes]) -> int:
     return len(applied)
 
 
+def _execute_migration_statement(conn: sqlite3.Connection, version: str, stmt: str) -> None:
+    stripped = _LEADING_SQL_TRIVIA_RE.sub("", stmt).strip()
+    if not stripped:
+        return
+    if _FORBIDDEN_MIGRATION_STMT_RE.match(stripped):
+        raise RuntimeError(f"Migration {version} cannot contain transaction control statements")
+    if not conn.in_transaction:
+        raise RuntimeError(f"Migration {version} lost active transaction before statement")
+    conn.execute(stmt)
+    if not conn.in_transaction:
+        raise RuntimeError(f"Migration {version} terminated outer transaction")
+
+
 def _apply(conn: sqlite3.Connection, version: str, script: bytes) -> None:
     # executescript would implicitly commit our transaction. Use SQLite's
     # statement parser so trigger bodies and quoted semicolons remain intact.
@@ -99,10 +134,12 @@ def _apply(conn: sqlite3.Connection, version: str, script: bytes) -> None:
     for part in re.findall(r"[^;]*;|[^;]+$", script.decode("utf-8")):
         pending += part
         if sqlite3.complete_statement(pending):
-            conn.execute(pending)
+            _execute_migration_statement(conn, version, pending)
             pending = ""
     if pending.strip():
-        conn.execute(pending)
+        _execute_migration_statement(conn, version, pending)
+    if not conn.in_transaction:
+        raise RuntimeError(f"Migration {version} terminated outer transaction")
     conn.execute(
         "INSERT INTO schema_migrations(version_id, ddl_sha256) VALUES (?, ?)",
         (version, hashlib.sha256(script).hexdigest()),
@@ -128,14 +165,27 @@ def init_database(db_path: Path, *, migrations_dir: Path | None = None) -> list[
         start = 0
         legacy = bool(columns) and "ddl_sha256" not in columns
         if legacy:
-            if has_data():
-                raise RuntimeError("Non-empty legacy database: manual backup/migration required")
+            legacy_versions = {
+                row[0] for row in conn.execute("SELECT version_id FROM schema_migrations")
+            }
+            has_extra_objects = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type IN ('view', 'trigger') LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+            is_known_stage0 = (
+                columns == {"version_id", "applied_at"}
+                and legacy_versions <= {SCHEMA_VERSION}
+                and set(tables) <= _STAGE0_TABLES
+                and not has_extra_objects
+            )
+            if not is_known_stage0 or has_data():
+                raise RuntimeError(
+                    "Unrecognized or non-empty legacy database: manual backup/migration required"
+                )
             # Rebuild under the write lock. SQLite checkpoints and removes
             # its own WAL/SHM on close; never unlink sidecars of a live DB.
-            for (view,) in conn.execute(
-                "SELECT name FROM sqlite_schema WHERE type='view'"
-            ).fetchall():
-                conn.execute(f"DROP VIEW {_quote_identifier(view)}")
             for table in reversed(tables):
                 conn.execute(f"DROP TABLE {_quote_identifier(table)}")
         elif columns:

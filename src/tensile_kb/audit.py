@@ -42,8 +42,12 @@ _QUERIES = {
     "zero_auto_flag_human_verdict": """SELECT 1 FROM validity_reviews WHERE entry_kind='auto_flag'
         AND (human_verdict IS NOT NULL OR coalesce(trim(rule_version),'')='')""",
     "zero_standard_fulltext": """SELECT 1 FROM knowledge_sources WHERE source_kind='standard_summary'
-        AND fulltext_allowed!=0 UNION ALL SELECT 1 FROM retrieval_chunks
-        WHERE fulltext_allowed=0 AND origin_type!='manual_summary'""",
+        AND fulltext_allowed!=0
+        UNION ALL SELECT 1 FROM retrieval_chunks
+        WHERE fulltext_allowed=0 AND origin_type!='manual_summary'
+        UNION ALL SELECT 1 FROM retrieval_chunks c JOIN knowledge_sources s ON s.source_id=c.source_id
+        WHERE (s.source_kind='standard_summary' OR s.fulltext_allowed=0)
+          AND (c.fulltext_allowed!=0 OR c.origin_type!='manual_summary')""",
     "zero_unapproved_source_in_approved_kg": """SELECT 1 FROM kg_assertions a JOIN knowledge_sources s USING(source_id)
         WHERE a.review_status='human_approved' AND s.review_status!='human_approved'""",
     "zero_unlicensed_fulltext_sources": """SELECT 1 FROM knowledge_sources WHERE fulltext_allowed=1
@@ -76,7 +80,7 @@ def _scan_results(directory: Path, unreadable: list[str]) -> AuditCheck:
         ext = path.suffix.lower()
         if ext not in {".md", ".json", ".yaml", ".yml", ".csv", ".txt"}:
             continue
-        private = re.search(r"/Users/|/home/|C:\\+Users\\+", content, re.IGNORECASE)
+        private = re.search(r"/Users/|/home/|[A-Za-z]:[/\\]+Users[/\\]+", content, re.IGNORECASE)
         if ext in {".json", ".yaml", ".yml", ".csv"}:
             try:
                 if ext == ".json":
@@ -114,6 +118,12 @@ def run_audit(
                     )
                 except (RuntimeError, sqlite3.Error) as exc:
                     checks.append(AuditCheck("schema_migrations_valid", False, str(exc)))
+                try:
+                    fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    detail = ", ".join(f"{r[0]}->{r[2]}" for r in fk_rows[:5])
+                    checks.append(AuditCheck("foreign_key_integrity", not fk_rows, detail))
+                except sqlite3.Error as exc:
+                    checks.append(AuditCheck("foreign_key_integrity", False, str(exc)))
                 for name, query in _QUERIES.items():
                     try:
                         checks.append(AuditCheck(name, conn.execute(query).fetchone() is None))
