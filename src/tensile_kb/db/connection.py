@@ -23,13 +23,16 @@ def _quote_identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def connect_sqlite(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
-    """打开 SQLite 连接；只读模式使用 URI mode=ro 零副作用打开，读写模式校验写路径边界并启用外键/WAL."""
+def connect_sqlite(
+    db_path: Path, *, readonly: bool = False, immutable: bool | None = None
+) -> sqlite3.Connection:
+    """打开 SQLite 连接；只读模式默认在可写目录使用 mode=ro（保障快照一致），仅对显式 frozen 或只读 WAL 目录使用 immutable=1."""
     if readonly:
         resolved = db_path.expanduser().resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"SQLite 数据库文件不存在: {resolved}")
-        if os.access(resolved.parent, os.W_OK):
+        use_immutable = (not os.access(resolved.parent, os.W_OK)) if immutable is None else immutable
+        if not use_immutable:
             query = "mode=ro"
         else:
             wal = Path(f"{resolved}-wal")
@@ -52,9 +55,11 @@ def connect_sqlite(db_path: Path, *, readonly: bool = False) -> sqlite3.Connecti
 
 
 @contextmanager
-def sqlite_session(db_path: Path, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
+def sqlite_session(
+    db_path: Path, *, readonly: bool = False, immutable: bool | None = None
+) -> Iterator[sqlite3.Connection]:
     """提供带自动提交/回滚（读写模式）与连接关闭保障的会话上下文."""
-    conn = connect_sqlite(db_path, readonly=readonly)
+    conn = connect_sqlite(db_path, readonly=readonly, immutable=immutable)
     try:
         yield conn
         if not readonly:
@@ -106,7 +111,7 @@ def _schema_fingerprint(conn: sqlite3.Connection) -> str:
 
 def _migration_authorizer(
     action: int,
-    _arg1: str | None,
+    arg1: str | None,
     _arg2: str | None,
     _db_name: str | None,
     _trigger: str | None,
@@ -117,6 +122,8 @@ def _migration_authorizer(
         sqlite3.SQLITE_ATTACH,
         sqlite3.SQLITE_DETACH,
     }:
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_PRAGMA and (arg1 or "").lower() == "foreign_keys":
         return sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_OK
 
@@ -171,12 +178,23 @@ def init_database(db_path: Path, *, migrations_dir: Path | None = None) -> list[
         tables = [r[0] for r in conn.execute(tables_query)]
         columns = {r[1] for r in conn.execute("PRAGMA table_info(schema_migrations)")}
 
-        def has_data():
+        def has_data() -> bool:
+            current_tables = [r[0] for r in conn.execute(tables_query)]
             return any(
                 conn.execute(f"SELECT 1 FROM {_quote_identifier(t)} LIMIT 1").fetchone()
-                for t in tables
+                for t in current_tables
                 if t != "schema_migrations"
             )
+
+        def create_backup() -> None:
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+            backup = assert_writable_db_path(Path(f"{db_path}.bak.{stamp}"))
+            backup.touch(exist_ok=False)
+            with (
+                closing(sqlite3.connect(backup)) as dest,
+                sqlite_session(db_path, readonly=True, immutable=False) as src,
+            ):
+                src.backup(dest)
 
         start = 0
         legacy = bool(columns) and "ddl_sha256" not in columns
@@ -202,16 +220,6 @@ def init_database(db_path: Path, *, migrations_dir: Path | None = None) -> list[
         elif tables:
             raise RuntimeError("Missing baseline: manual migration required")
 
-        if 0 < start < len(scripts) and has_data():
-            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-            backup = assert_writable_db_path(Path(f"{db_path}.bak.{stamp}"))
-            backup.touch(exist_ok=False)
-            with (
-                closing(sqlite3.connect(backup)) as dest,
-                sqlite_session(db_path, readonly=True) as src,
-            ):
-                src.backup(dest)
-
         for index, (version, script) in enumerate(list(scripts.items())[start:], start):
             if index != start:
                 conn.execute("BEGIN IMMEDIATE")
@@ -219,6 +227,8 @@ def init_database(db_path: Path, *, migrations_dir: Path | None = None) -> list[
                 if verify_history(conn, scripts) > index:
                     conn.commit()
                     continue
+            if index > 0 and has_data():
+                create_backup()
             _apply(conn, version, script)
             conn.commit()
             if legacy and index == 0:

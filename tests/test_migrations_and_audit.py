@@ -111,6 +111,7 @@ def test_legacy_unrecognized_db_refused_without_data_loss(tmp_path, setup_sql):
         "CREATE TABLE extra(x INT); ROLLBACK;",
         "CREATE TABLE extra(x INT); \ufeffCOMMIT;",
         "CREATE TABLE extra(x INT); SAVEPOINT sp1;",
+        "PRAGMA foreign_keys = OFF; CREATE TABLE extra(x INT);",
     ],
 )
 def test_migration_rejects_transaction_control_statements(tmp_path, bad_sql):
@@ -124,6 +125,26 @@ def test_migration_rejects_transaction_control_statements(tmp_path, bad_sql):
         assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='extra'").fetchone()
         versions = [r[0] for r in c.execute("SELECT version_id FROM schema_migrations")]
         assert versions == [SCHEMA_VERSION]
+
+
+def test_per_migration_backup_created_when_earlier_step_populates_db(tmp_path):
+    db = tmp_path / "multi_step.db"
+    init_database(db)
+    (tmp_path / f"{SCHEMA_VERSION}.sql").write_text(load_schema_sql())
+    (tmp_path / "0002_seed.sql").write_text(
+        "INSERT INTO kg_entities(entity_id, category, canonical_name) "
+        "VALUES ('seed_1', 'curve_feature', 'seed_feature');",
+        encoding="utf-8",
+    )
+    (tmp_path / "0003_alter.sql").write_text(
+        "CREATE TABLE migrated_extra(x INT);", encoding="utf-8"
+    )
+    assert "migrated_extra" in init_database(db, migrations_dir=tmp_path)
+    backups = sorted(tmp_path.glob("multi_step.db.bak.*"))
+    assert len(backups) == 1
+    with sqlite_session(backups[0], readonly=True) as c:
+        assert c.execute("SELECT entity_id FROM kg_entities").fetchone()[0] == "seed_1"
+        assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='migrated_extra'").fetchone()
 
 
 def test_migration_allows_trigger_with_begin_end(tmp_path):
@@ -482,3 +503,31 @@ def test_audit_markdown_cross_entry_ok_and_json_escaped_path_caught(tmp_path, mo
     bad_json = runner.invoke(app, ["audit", "--json", "--db", str(db)])
     assert bad_json.exit_code == 1
     assert "escaped.json" in bad_json.output
+    (results / "escaped.json").unlink()
+
+    # Markdown pipe table: compliant rows pass, violating standard_summary=true row fails.
+    (results / "table_ok.md").write_text(
+        "| source_id | source_kind | fulltext_allowed |\n"
+        "| --- | --- | --- |\n"
+        "| std_1 | standard_summary | false |\n"
+        "| oa_1 | oa_paper | true |\n",
+        encoding="utf-8",
+    )
+    assert runner.invoke(app, ["audit", "--strict", "--db", str(db)]).exit_code == 0
+
+    (results / "table_bad.md").write_text(
+        "| source_id | source_kind | fulltext_allowed |\n"
+        "| --- | --- | --- |\n"
+        "| std_1 | standard_summary | true |\n",
+        encoding="utf-8",
+    )
+    bad_tbl = runner.invoke(app, ["audit", "--json", "--db", str(db)])
+    assert bad_tbl.exit_code == 1
+    assert "table_bad.md" in bad_tbl.output
+    (results / "table_bad.md").unlink()
+
+    # Cyclic YAML anchor in Markdown fenced block fails compliance safely without RecursionError.
+    (results / "cyclic.md").write_text("```yaml\na: &a\n  - *a\n```\n", encoding="utf-8")
+    bad_cyc = runner.invoke(app, ["audit", "--json", "--db", str(db)])
+    assert bad_cyc.exit_code == 1
+    assert "cyclic.md" in bad_cyc.output

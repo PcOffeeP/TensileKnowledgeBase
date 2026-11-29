@@ -60,34 +60,74 @@ _FULLTEXT_TRUE_RE = re.compile(r"""["']?fulltext_allowed["']?\s*:\s*(true|1)\b""
 _FENCED_BLOCK_RE = re.compile(r"```([^\n`]*)\n(.*?)```", re.DOTALL)
 
 
-def _has_private_path(value) -> bool:
+def _has_private_path(value, _seen: set[int] | None = None) -> bool:
     if isinstance(value, str):
         return _PRIVATE_PATH_RE.search(value) is not None
-    if isinstance(value, dict):
-        return any(_has_private_path(k) or _has_private_path(v) for k, v in value.items())
-    if isinstance(value, list):
-        return any(_has_private_path(item) for item in value)
+    if isinstance(value, (dict, list)):
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            return False
+        seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                return any(
+                    _has_private_path(k, seen) or _has_private_path(v, seen)
+                    for k, v in value.items()
+                )
+            return any(_has_private_path(item, seen) for item in value)
+        finally:
+            seen.discard(obj_id)
     return False
 
 
-def _standard_fulltext(value) -> bool:
-    if isinstance(value, dict):
-        if "standard_summary" in value.values() and str(value.get("fulltext_allowed")).lower() in {
-            "true",
-            "1",
-        }:
-            return True
-        return any(_standard_fulltext(v) for v in value.values())
-    return isinstance(value, list) and any(_standard_fulltext(v) for v in value)
+def _standard_fulltext(value, _seen: set[int] | None = None) -> bool:
+    if isinstance(value, (dict, list)):
+        seen = set() if _seen is None else _seen
+        obj_id = id(value)
+        if obj_id in seen:
+            return True  # cyclic YAML/object graph cannot establish compliance
+        seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                if "standard_summary" in value.values() and str(
+                    value.get("fulltext_allowed")
+                ).lower() in {"true", "1"}:
+                    return True
+                return any(_standard_fulltext(v, seen) for v in value.values())
+            return any(_standard_fulltext(v, seen) for v in value)
+        finally:
+            seen.discard(obj_id)
+    return False
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    stripped = line.strip().removeprefix("|").removesuffix("|")
+    return [cell.strip().strip("`*_ ") for cell in stripped.split("|")]
+
+
+def _table_block_standard_fulltext(lines: list[str]) -> bool:
+    rows = [_split_md_table_row(ln) for ln in lines]
+    if len(rows) >= 2 and all(re.fullmatch(r":?-{2,}:?", c or "") for c in rows[1]):
+        headers = [h.lower() for h in rows[0]]
+        for data_row in rows[2:]:
+            row_map = {
+                headers[idx]: data_row[idx]
+                for idx in range(min(len(headers), len(data_row)))
+            }
+            if _standard_fulltext(row_map):
+                return True
+    return any(
+        "standard_summary" in ln and _FULLTEXT_TRUE_RE.search(ln) is not None for ln in lines
+    )
 
 
 def _text_block_standard_fulltext(block: str) -> bool:
-    # Split Markdown table rows individually so adjacent rows never cross-match.
+    # Split Markdown table rows and correlate header/cell columns so pipe tables
+    # are checked per row without cross-row false positives.
     lines = [ln for ln in block.splitlines() if ln.strip()]
     if lines and all(ln.lstrip().startswith("|") for ln in lines):
-        return any(
-            "standard_summary" in ln and _FULLTEXT_TRUE_RE.search(ln) is not None for ln in lines
-        )
+        return _table_block_standard_fulltext(lines)
     return "standard_summary" in block and _FULLTEXT_TRUE_RE.search(block) is not None
 
 
