@@ -51,6 +51,14 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
     if output.is_relative_to(directory) or db.is_relative_to(directory):
         raise ValueError("write targets must be outside the input directory")
     files = _snapshot(directory, cfg.file_glob)
+    for rel in files:
+        if any(part != part.strip() for part in rel.parts):
+            raise ValueError(
+                f"curve filename contains leading or trailing whitespace: {rel.as_posix()!r}"
+            )
+    current_rids = [f"{cfg.dataset_id}::{rel.as_posix()}" for rel in files]
+    if len(set(current_rids)) != len(current_rids):
+        raise ValueError("duplicate normalized curve record IDs in batch")
     config_hash = digest(raw)
     combined = digest(
         json.dumps([config_hash, [(p.as_posix(), h) for p, h in files.items()]]).encode()
@@ -70,13 +78,13 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                 len(files),
             )
             if noop:
+                placeholders = ",".join("?" for _ in current_rids)
                 existing_paths = [
                     r[0]
                     for r in conn.execute(
-                        "SELECT c.normalized_channels_path FROM curve_records c "
-                        "JOIN experiment_records e ON e.record_id = c.record_id "
-                        "WHERE e.dataset_id=?",
-                        (cfg.dataset_id,),
+                        f"SELECT c.normalized_channels_path FROM curve_records c "
+                        f"WHERE c.record_id IN ({placeholders})",
+                        current_rids,
                     )
                     if r[0]
                 ]
@@ -85,7 +93,7 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                     for p in existing_paths
                     if not (root / p).is_file() and not (db.parent / p).is_file()
                 ]
-                if not missing_artifacts:
+                if len(existing_paths) == len(current_rids) and not missing_artifacts:
                     return {
                         "batch_id": batch,
                         "dataset_id": cfg.dataset_id,
@@ -103,6 +111,48 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                     config_hash,
                     len(files),
                     force=True,
+                )
+            # Reconcile removed curve sources inside the same transaction:
+            # fail-closed if any removed record has human verdicts or KG assertions.
+            existing_rids = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT record_id FROM experiment_records WHERE dataset_id=?",
+                    (cfg.dataset_id,),
+                )
+            }
+            stale_rids = sorted(existing_rids - set(current_rids))
+            if stale_rids:
+                placeholders = ",".join("?" for _ in stale_rids)
+                protected_human = {
+                    r[0]
+                    for r in conn.execute(
+                        f"SELECT DISTINCT record_id FROM validity_reviews "
+                        f"WHERE entry_kind='human_verdict' AND record_id IN ({placeholders})",
+                        stale_rids,
+                    )
+                }
+                protected_kg = {
+                    r[0]
+                    for r in conn.execute(
+                        f"SELECT DISTINCT experiment_record_id FROM kg_assertions "
+                        f"WHERE experiment_record_id IN ({placeholders})",
+                        stale_rids,
+                    )
+                }
+                protected = sorted(protected_human | protected_kg)
+                if protected:
+                    raise ValueError(
+                        "Cannot remove curve sources with existing human verdicts or KG assertions: "
+                        + ", ".join(protected)
+                    )
+                conn.execute(
+                    f"DELETE FROM validity_reviews WHERE entry_kind='auto_flag' AND record_id IN ({placeholders})",
+                    stale_rids,
+                )
+                conn.execute(
+                    f"DELETE FROM experiment_records WHERE record_id IN ({placeholders})",
+                    stale_rids,
                 )
             conn.execute("PRAGMA defer_foreign_keys=ON")
             seen_targets: set[Path] = set()

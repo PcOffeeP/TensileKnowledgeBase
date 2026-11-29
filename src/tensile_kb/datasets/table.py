@@ -16,6 +16,7 @@ def read_rows(data, cfg, required):
             openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         ) as book:
             sheet = book[cfg.sheet_name] if cfg.sheet_name else book.active
+            sheet.reset_dimensions()
             cells = list(sheet.values)
     if len(cells) <= cfg.header_row:
         raise ValueError("missing header")

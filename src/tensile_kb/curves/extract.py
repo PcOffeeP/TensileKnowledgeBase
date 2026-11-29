@@ -9,13 +9,16 @@ def _drops(signal, peak_index, minimum):
     peak = signal[peak_index]
     if peak <= 0:
         return []
-    high = signal[0]
+    # Clamp post-fracture load-cell negative undershoot to 0 before thresholding so
+    # sub-zero ringing cannot create bogus zero-ratio drop events.
+    clamped = [max(v, 0.0) for v in signal]
+    high = clamped[0]
     events = []
     active = False
-    for i in range(1, len(signal)):
-        value = signal[i]
-        if active and value > signal[i - 1]:
-            ratio = min(1.0, max(0.0, (high - max(signal[i - 1], 0.0)) / peak))
+    for i in range(1, len(clamped)):
+        value = clamped[i]
+        if active and value > clamped[i - 1]:
+            ratio = min(1.0, max(0.0, (high - clamped[i - 1]) / peak))
             events.append((i - 1, ratio))
             high = value
             active = False
@@ -23,8 +26,8 @@ def _drops(signal, peak_index, minimum):
         if high - value >= minimum * peak:
             active = True
     if active:
-        ratio = min(1.0, max(0.0, (high - max(signal[-1], 0.0)) / peak))
-        events.append((len(signal) - 1, ratio))
+        ratio = min(1.0, max(0.0, (high - clamped[-1]) / peak))
+        events.append((len(clamped) - 1, ratio))
     return events
 
 

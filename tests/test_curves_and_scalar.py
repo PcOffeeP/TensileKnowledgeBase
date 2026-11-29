@@ -293,12 +293,13 @@ def test_post_fracture_negative_undershoot_and_zero_strain_variance(tmp_path):
     inputs = tmp_path / "inputs"
     inputs.mkdir()
     db = tmp_path / "db"
-    # Post-fracture load cell undershoot (-2 MPa after 100 MPa peak) must clamp max_drop_ratio <= 1.0,
+    # Post-fracture load cell undershoot with repeated sub-zero ringing must clamp to 0 before
+    # drop thresholding (exact 1 drop with ratio 1.0, never a bogus 2nd zero-ratio drop),
     # and identical strain values inside the fit window must flag insufficient fit points.
     (inputs / "ringing.csv").write_text(
         "strain,stress\n"
         "0.001,10\n0.001,20\n0.001,30\n0.001,40\n0.001,50\n"
-        "0.02,100\n0.025,-2\n"
+        "0.02,100\n0.025,-2\n0.026,-1\n0.027,-8\n0.028,-1\n"
     )
     cli(
         "ingest",
@@ -315,6 +316,7 @@ def test_post_fracture_negative_undershoot_and_zero_strain_variance(tmp_path):
     with sqlite_session(db, readonly=True) as conn:
         r = conn.execute("SELECT * FROM curve_records").fetchone()
         assert r["linear_slope_mpa"] is None
+        assert r["load_drop_count"] == 1
         assert r["max_drop_ratio"] == pytest.approx(1.0)
         assert json.loads(r["feature_params_json"])["slope_skip_reason"] == "zero_strain_variance"
         assert {x[0] for x in conn.execute("SELECT flag_code FROM validity_reviews")} == {
@@ -438,3 +440,98 @@ def test_load_drop_prefers_load_channel_and_collision_free_artifacts_and_missing
             "SELECT normalized_channels_path FROM curve_records WHERE source_file_rel='sample.csv'"
         ).fetchone()[0]
         assert (tmp_path / rebuilt_path).is_file()
+
+
+@pytest.mark.curves
+def test_removed_curve_reconciliation_and_trailing_whitespace_rejection(tmp_path):
+    pytest.importorskip("numpy")
+    inputs, outputs, db, config = (
+        tmp_path / "inputs",
+        tmp_path / "out",
+        tmp_path / "kb.db",
+        tmp_path / "cfg.yaml",
+    )
+    inputs.mkdir()
+    cfg = yaml.safe_load(PEEK.read_bytes())
+    cfg["file_glob"] = "*"
+    config.write_text(yaml.safe_dump(cfg))
+
+    curve_data = "strain,stress\n.0005,2\n.001,4\n.0015,6\n.002,8\n.0025,10\n.02,90\n"
+    (inputs / "a.csv").write_text(curve_data)
+    (inputs / "b.csv").write_text(curve_data)
+    args = [
+        "ingest",
+        "curves",
+        "--config",
+        config,
+        "--input-dir",
+        inputs,
+        "--channels-dir",
+        outputs,
+        "--db",
+        db,
+    ]
+    cli(*args)
+    # Remove unreviewed b.csv: re-import reconciles it cleanly and subsequent rerun is no-op.
+    (inputs / "b.csv").unlink()
+    cli(*args)
+    with sqlite_session(db, readonly=True) as conn:
+        assert [r[0] for r in conn.execute("SELECT source_file_rel FROM curve_records")] == ["a.csv"]
+    assert json.loads(cli(*args))["skipped_noop"]
+
+    # Human-reviewed curve cannot be silently removed on re-import.
+    cli(
+        "review",
+        "decide",
+        "zenodo.15462543::a.csv",
+        "--verdict",
+        "valid",
+        "--reviewer",
+        "tester",
+        "--rationale",
+        "verified",
+        "--db",
+        db,
+    )
+    (inputs / "c.csv").write_text(curve_data)
+    (inputs / "a.csv").unlink()
+    cli(*args, ok=False)
+    with sqlite_session(db, readonly=True) as conn:
+        assert [r[0] for r in conn.execute("SELECT source_file_rel FROM curve_records")] == ["a.csv"]
+
+    # Trailing-whitespace filename must be rejected rather than colliding after Pydantic strip.
+    (inputs / "a.csv").write_text(curve_data)
+    (inputs / "a.csv ").write_text(curve_data)
+    cli(*args, ok=False)
+
+
+@pytest.mark.curves
+def test_xlsx_truncated_dimension_tag_reads_all_rows(tmp_path):
+    import zipfile
+
+    xl = pytest.importorskip("openpyxl")
+    source = tmp_path / "truncated_dim.xlsx"
+    book = xl.Workbook()
+    ws = book.active
+    ws.append(["temperature", "strength"])
+    ws.append([350, 90])
+    ws.append([380, 95])
+    book.save(source)
+
+    # Rewrite worksheet XML dimension from A1:B3 to A1:B2 to simulate corrupt sheet dimension metadata.
+    patched = tmp_path / "patched.xlsx"
+    with zipfile.ZipFile(source, "r") as zin, zipfile.ZipFile(patched, "w") as zout:
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                raw = raw.replace(b'ref="A1:B3"', b'ref="A1:B2"')
+            zout.writestr(item, raw)
+
+    cfg = yaml.safe_load(SCALAR.read_bytes())
+    cfg["file_format"] = "xlsx"
+    cfg_path = tmp_path / "scalar_xlsx.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    db = tmp_path / "xlsx_dim.db"
+    cli("ingest", "scalar", "--config", cfg_path, "--file", patched, "--db", db)
+    with sqlite_session(db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM scalar_benchmarks").fetchone()[0] == 2
