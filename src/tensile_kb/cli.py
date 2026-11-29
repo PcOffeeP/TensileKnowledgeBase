@@ -212,7 +212,7 @@ def _target(db):
 def _report(fn, as_json, *args, **kwargs):
     try:
         result = fn(*args, **kwargs)
-    except (ValueError, LookupError, OSError, sqlite3.Error) as exc:
+    except (ValueError, LookupError, OSError, sqlite3.Error, csv.Error) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps(result, ensure_ascii=False, indent=None if as_json else 2))

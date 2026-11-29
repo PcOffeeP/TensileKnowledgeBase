@@ -220,23 +220,27 @@ def _matches_synthetic_manifest(manifest_path: Path, digest: str) -> bool:
         root = json.loads(manifest_path.read_text(encoding="utf-8"))
         return (
             isinstance(root, dict)
-            and root.get("schema") == "tensile-video-dataset/v1"
             and root.get("validation_dataset", {}).get("labels", {}).get("sha256") == digest
         )
     except (OSError, ValueError, AttributeError):
         return False
 
 
-def _guard_source_origin_crossover(path: Path, digest: str, *, synthetic: bool) -> None:
+def _guard_source_origin_crossover(
+    path: Path, digest: str, *, synthetic: bool, manifest_path: Path | None = None
+) -> None:
     resolved = path.expanduser().resolve()
     known = load_external_sources()
     if not synthetic:
         if resolved == known["synthetic_visual_csv"].resolve():
             raise ValueError("Refusing to ingest configured synthetic visual CSV as real_experiment")
-        for candidate_manifest in (
+        candidates = [
             resolved.parent / "manifest.json",
             known["synthetic_manifest_json"].resolve(),
-        ):
+        ]
+        if manifest_path is not None:
+            candidates.append(manifest_path.expanduser().resolve())
+        for candidate_manifest in candidates:
             if _matches_synthetic_manifest(candidate_manifest, digest):
                 raise ValueError(
                     "Refusing to ingest a synthetic visual dataset matching manifest.json as real_experiment"
@@ -250,7 +254,9 @@ def _prepare(path, synthetic, manifest_path):
     resolved_path = path.expanduser().resolve()
     snapshot = resolved_path.read_bytes()
     digest = hashlib.sha256(snapshot).hexdigest()
-    _guard_source_origin_crossover(resolved_path, digest, synthetic=synthetic)
+    _guard_source_origin_crossover(
+        resolved_path, digest, synthetic=synthetic, manifest_path=manifest_path
+    )
     with io.TextIOWrapper(io.BytesIO(snapshot), encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream, strict=True)
         header = reader.fieldnames or []
@@ -310,10 +316,10 @@ def _store_batch(conn, batch):
         existing_meta = json.loads(identity[2]) if identity[2] else {}
         existing_path_sha = existing_meta.get("source_path_sha256")
         incoming_path_sha = ds.metadata.get("source_path_sha256")
-        if existing_path_sha and incoming_path_sha and existing_path_sha != incoming_path_sha:
+        if not existing_path_sha or existing_path_sha != incoming_path_sha:
             raise ValueError(
                 f"Source path mismatch for existing dataset {ds.dataset_id}: "
-                "refusing to overwrite records from a different source CSV"
+                "refusing to overwrite records from an unbound or different source CSV"
             )
     latest = conn.execute(
         "SELECT batch_id, importer_version, source_sha256 FROM ingest_batches "
@@ -403,13 +409,21 @@ def import_visual_csv(
     synthetic_csv: Path | None = None,
     manifest_path: Path | None = None,
 ) -> list[dict]:
+    if (
+        real_csv is not None
+        and synthetic_csv is not None
+        and real_csv.expanduser().resolve() == synthetic_csv.expanduser().resolve()
+    ):
+        raise ValueError("Refusing to ingest the same visual CSV as both real and synthetic")
     batches = []
     if real_csv is not None:
-        batches.append(_prepare(real_csv, False, None))
+        batches.append(_prepare(real_csv, False, manifest_path))
     if synthetic_csv is not None:
         batches.append(_prepare(synthetic_csv, True, manifest_path))
     if not batches:
         raise ValueError("No visual CSV source selected")
+    if len(batches) == 2 and batches[0].dataset.source_sha256 == batches[1].dataset.source_sha256:
+        raise ValueError("Refusing to ingest identical CSV content as both real and synthetic")
     init_database(db_path)
     with sqlite_session(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")

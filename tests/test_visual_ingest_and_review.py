@@ -489,6 +489,48 @@ def test_ingest_rejects_synthetic_real_crossover_and_non_finite_floats(tmp_path)
         assert res_real_syn.exit_code != 0
         assert not any(v for k, v in list_table_counts(db).items() if k != "schema_migrations")
 
+    # Custom-named manifest passed with --synthetic-manifest must also block real crossover & dual ingest.
+    custom_dir = tmp_path / "custom_syn"
+    custom_dir.mkdir()
+    custom_csv = csv_file(custom_dir / "pack.csv", [row()])
+    custom_manifest = manifest(custom_dir / "pack.json", custom_csv)
+    res_dual = invoke(
+        "ingest",
+        "visual",
+        "--db",
+        db,
+        "--real-csv",
+        custom_csv,
+        "--synthetic-csv",
+        custom_csv,
+        "--synthetic-manifest",
+        custom_manifest,
+    )
+    assert res_dual.exit_code != 0
+    assert not any(v for k, v in list_table_counts(db).items() if k != "schema_migrations")
+
+    res_custom_real = invoke(
+        "ingest",
+        "visual",
+        "--db",
+        db,
+        "--source",
+        "real",
+        "--real-csv",
+        custom_csv,
+        "--synthetic-manifest",
+        custom_manifest,
+    )
+    assert res_custom_real.exit_code != 0
+    assert not any(v for k, v in list_table_counts(db).items() if k != "schema_migrations")
+
+    # Malformed CSV quoting (csv.Error) must return clean CLI error without traceback.
+    malformed = tmp_path / "malformed.csv"
+    malformed.write_text('id,video_path\n"unclosed,videos/v.mp4\n', encoding="utf-8")
+    res_csv_err = invoke("ingest", "visual", "--db", db, "--source", "real", "--real-csv", malformed)
+    assert res_csv_err.exit_code == 1
+    assert "Error:" in res_csv_err.output
+
     # Non-finite floats (inf / nan) must be rejected so JSON output stays strictly valid.
     for bad_row in [
         row(视频时长="inf"),
