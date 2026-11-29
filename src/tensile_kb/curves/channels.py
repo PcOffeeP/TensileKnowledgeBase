@@ -29,7 +29,7 @@ def normalize_channels(data, cfg):
         if (
             "stress_mpa" not in row
             and cfg.cross_section_area_mm2
-            and cfg.stress_convention != "load_only"
+            and cfg.stress_convention == "engineering"
         ):
             row["stress_mpa"] = finite(row["load_n"] / cfg.cross_section_area_mm2)
         rows.append(row)

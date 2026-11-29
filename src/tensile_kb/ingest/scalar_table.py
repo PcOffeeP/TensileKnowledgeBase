@@ -53,6 +53,7 @@ def import_scalar_table(db_path, config, file):
             len(rows),
         )
         if not noop:
+            models = []
             seen = set()
             for i, row in enumerate(rows, 1):
                 raw_id = row[cfg.row_id_column] if cfg.row_id_column else f"row_{i:04d}"
@@ -61,18 +62,32 @@ def import_scalar_table(db_path, config, file):
                     raise ValueError("empty or duplicate source_row_id")
                 seen.add(ident)
                 grade = row.get(cfg.material_grade_column)
-                model = ScalarBenchmarkContract(
-                    dataset_id=cfg.dataset_id,
-                    batch_id=batch,
-                    source_row_id=ident,
-                    benchmark_id=f"{cfg.dataset_id}::{ident}",
-                    material_class=cfg.material_class,
-                    material_grade=str(grade) if grade is not None else None,
-                    source_doi=cfg.source_doi,
-                    raw_row=row,
-                    process_params=_map(row, cfg.process_param_columns),
-                    reported_metrics=_map(row, cfg.metric_columns),
+                models.append(
+                    ScalarBenchmarkContract(
+                        dataset_id=cfg.dataset_id,
+                        batch_id=batch,
+                        source_row_id=ident,
+                        benchmark_id=f"{cfg.dataset_id}::{ident}",
+                        material_class=cfg.material_class,
+                        material_grade=str(grade) if grade is not None else None,
+                        source_doi=cfg.source_doi,
+                        raw_row=row,
+                        process_params=_map(row, cfg.process_param_columns),
+                        reported_metrics=_map(row, cfg.metric_columns),
+                    )
                 )
+            # Reconcile removed rows cleanly inside the single transaction:
+            # positional snapshots replace cleanly; keyed snapshots prune removed IDs.
+            if cfg.row_id_column is None:
+                conn.execute("DELETE FROM scalar_benchmarks WHERE dataset_id=?", (cfg.dataset_id,))
+            else:
+                active = [m.source_row_id for m in models]
+                conn.execute(
+                    f"DELETE FROM scalar_benchmarks WHERE dataset_id=? "
+                    f"AND source_row_id NOT IN ({','.join('?' for _ in active)})",
+                    (cfg.dataset_id, *active),
+                )
+            for model in models:
                 persist(
                     conn,
                     "scalar_benchmarks",

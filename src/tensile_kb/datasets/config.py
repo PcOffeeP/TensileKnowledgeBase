@@ -107,11 +107,21 @@ class CurveDatasetConfig(DatasetConfig):
     def mechanics(self):
         if self.strain_method == StrainMethod.NONE:
             raise ValueError("strain_method cannot be none")
-        if (
-            not (self.columns.stress_mpa or self.cross_section_area_mm2)
-            and self.stress_convention != StressConvention.LOAD_ONLY
+        if self.stress_convention == StressConvention.LOAD_ONLY:
+            if not self.columns.load_n:
+                raise ValueError("load_only requires a mapped load_n column")
+            if self.columns.stress_mpa is not None:
+                raise ValueError("load_only forbids mapping a stress_mpa column")
+            if self.cross_section_area_mm2 is not None:
+                raise ValueError("load_only forbids cross_section_area_mm2 stress derivation")
+        elif not self.columns.stress_mpa and (
+            self.stress_convention != StressConvention.ENGINEERING
+            or self.cross_section_area_mm2 is None
         ):
-            raise ValueError("load only without stress or area")
+            raise ValueError(
+                "constant cross_section_area_mm2 can only derive engineering stress; "
+                "true/unknown stress conventions require an explicit stress_mpa column"
+            )
         if Path(self.file_glob).is_absolute() or ".." in Path(self.file_glob).parts:
             raise ValueError("file_glob must stay within input directory")
         return self

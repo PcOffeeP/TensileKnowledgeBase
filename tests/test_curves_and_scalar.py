@@ -320,3 +320,121 @@ def test_post_fracture_negative_undershoot_and_zero_strain_variance(tmp_path):
         assert {x[0] for x in conn.execute("SELECT flag_code FROM validity_reviews")} == {
             "curve_insufficient_fit_points"
         }
+
+
+def test_scalar_snapshot_reimport_prunes_deleted_rows(tmp_path):
+    db, source = tmp_path / "scalar_prune.db", tmp_path / "table.csv"
+    source.write_text("temperature,strength\n350,90\n380,95\n", encoding="utf-8-sig")
+    args = ["ingest", "scalar", "--config", SCALAR, "--file", source, "--db", db]
+    cli(*args)
+    # Delete first row and re-import: must keep exact 1 row (380/95), zero stale duplicate row_0002.
+    source.write_text("temperature,strength\n380,95\n", encoding="utf-8-sig")
+    cli(*args)
+    with sqlite_session(db, readonly=True) as conn:
+        rows = conn.execute(
+            "SELECT source_row_id, process_params_json FROM scalar_benchmarks ORDER BY source_row_id"
+        ).fetchall()
+        assert len(rows) == 1
+        assert json.loads(rows[0]["process_params_json"]) == {"temperature_c": 380}
+
+
+def test_curve_config_rejects_true_stress_from_constant_area_and_load_only_with_stress():
+    from tensile_kb.datasets.config import CurveDatasetConfig
+
+    base = yaml.safe_load(PEEK.read_bytes())
+    # True stress cannot be derived from constant initial cross_section_area_mm2.
+    with pytest.raises(ValueError, match="engineering"):
+        CurveDatasetConfig.model_validate(
+            base
+            | {
+                "stress_convention": "true",
+                "columns": {"load_n": {"source_column": "load", "unit": "N"}},
+                "cross_section_area_mm2": 10.0,
+            }
+        )
+    # load_only forbids mapping stress_mpa.
+    with pytest.raises(ValueError, match="load_only"):
+        CurveDatasetConfig.model_validate(
+            base
+            | {
+                "stress_convention": "load_only",
+                "columns": {
+                    "load_n": {"source_column": "load", "unit": "N"},
+                    "stress_mpa": {"source_column": "stress", "unit": "MPa"},
+                },
+            }
+        )
+
+
+@pytest.mark.curves
+def test_load_drop_prefers_load_channel_and_collision_free_artifacts_and_missing_rebuild(tmp_path):
+    pytest.importorskip("numpy")
+    inputs, outputs, db, config = (
+        tmp_path / "inputs",
+        tmp_path / "out",
+        tmp_path / "kb.db",
+        tmp_path / "cfg.yaml",
+    )
+    inputs.mkdir()
+    cfg = yaml.safe_load(PEEK.read_bytes())
+    cfg.update(
+        stress_convention="true",
+        file_glob="*",
+        columns={
+            "load_n": {"source_column": "load", "unit": "N"},
+            "stress_mpa": {"source_column": "stress", "unit": "MPa"},
+        },
+        extraction={"strain_range": None},
+    )
+    config.write_text(yaml.safe_dump(cfg))
+
+    # Load drops 25/110 = 22.7% pre-peak while true stress rises monotonically: must detect load drop!
+    (inputs / "sample.csv").write_text("load,stress\n100,50\n75,55\n110,90\n")
+    (inputs / "sample.txt").write_text("load,stress\n50,25\n80,40\n")
+    (inputs / "sample.csv.txt").write_text("load,stress\n60,30\n90,45\n")
+
+    args = [
+        "ingest",
+        "curves",
+        "--config",
+        config,
+        "--input-dir",
+        inputs,
+        "--channels-dir",
+        outputs,
+        "--db",
+        db,
+    ]
+    cli(*args)
+    with sqlite_session(db, readonly=True) as conn:
+        rows = conn.execute(
+            "SELECT record_id, source_file_rel, normalized_channels_path, normalized_channels_sha256, "
+            "load_drop_count, feature_params_json FROM curve_records ORDER BY source_file_rel"
+        ).fetchall()
+        assert len(rows) == 3
+        paths = [r["normalized_channels_path"] for r in rows]
+        assert len(set(paths)) == 3  # zero filename collisions across sample.csv / sample.txt / sample.csv.txt
+        for r in rows:
+            actual = hashlib.sha256((tmp_path / r["normalized_channels_path"]).read_bytes()).hexdigest()
+            assert actual == r["normalized_channels_sha256"]
+        sample_csv_row = next(r for r in rows if r["source_file_rel"] == "sample.csv")
+        assert sample_csv_row["load_drop_count"] == 1
+        assert json.loads(sample_csv_row["feature_params_json"])["load_drop_channel"] == "load_n"
+        flags = [
+            f[0]
+            for f in conn.execute(
+                "SELECT flag_code FROM validity_reviews WHERE record_id=?",
+                (sample_csv_row["record_id"],),
+            )
+        ]
+        assert "curve_pre_peak_load_drop" in flags
+
+        # Deleting one normalized artifact must cause re-import to rebuild rather than skipped_noop.
+        (tmp_path / sample_csv_row["normalized_channels_path"]).unlink()
+    rebuild = json.loads(cli(*args))
+    assert not rebuild["skipped_noop"]
+    with sqlite_session(db, readonly=True) as conn:
+        rebuilt_path = conn.execute(
+            "SELECT normalized_channels_path FROM curve_records WHERE source_file_rel='sample.csv'"
+        ).fetchone()[0]
+        assert (tmp_path / rebuilt_path).is_file()

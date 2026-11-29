@@ -34,8 +34,9 @@ def persist(conn, table, keys, model, json_fields):
     upsert(conn, table, keys, row)
 
 
-def begin_batch(conn, cfg, modality, version, path, source_hash, config_hash, count):
-    conn.execute("BEGIN IMMEDIATE")
+def begin_batch(conn, cfg, modality, version, path, source_hash, config_hash, count, *, force=False):
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     meta = {
         "source_path_sha256": digest(str(path.resolve()).encode()),
         "config_sha256": config_hash,
@@ -57,7 +58,8 @@ def begin_batch(conn, cfg, modality, version, path, source_hash, config_hash, co
             (cfg.dataset_id,),
         ).fetchone()
         if (
-            latest
+            not force
+            and latest
             and latest["status"] == "succeeded"
             and latest["importer_version"] == version
             and latest["source_sha256"] == source_hash

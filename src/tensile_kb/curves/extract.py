@@ -45,31 +45,39 @@ def extract_curve_features(rows, cfg):
         "max_drop_ratio": None,
     }
     flags = []
-    key = "stress_mpa" if "stress_mpa" in rows[0] else "load_n"
-    if key not in rows[0]:
-        return features, flags
-    signal = [r[key] for r in rows]
-    peak = int(np.argmax(signal))
-    events = _drops(signal, peak, cfg.extraction.load_drop_min_ratio)
-    pre = [ratio for i, ratio in events if i < peak]
-    params.update(
-        pre_peak_drop_count=len(pre),
-        post_peak_drop_count=len(events) - len(pre),
-        max_pre_peak_drop_ratio=max(pre, default=None),
+    drop_key = (
+        "load_n"
+        if "load_n" in rows[0]
+        else ("stress_mpa" if "stress_mpa" in rows[0] and cfg.stress_convention != "load_only" else None)
     )
-    features.update(
-        load_drop_count=len(events), max_drop_ratio=max((r for _, r in events), default=None)
-    )
-    if pre and max(pre) >= cfg.extraction.pre_peak_slip_drop_ratio:
-        flags.append(Flag.PRE_PEAK_LOAD_DROP)
+    if drop_key is not None:
+        drop_signal = [r[drop_key] for r in rows]
+        drop_peak = int(np.argmax(drop_signal))
+        events = _drops(drop_signal, drop_peak, cfg.extraction.load_drop_min_ratio)
+        pre = [ratio for i, ratio in events if i < drop_peak]
+        params.update(
+            load_drop_channel="load_n" if drop_key == "load_n" else "stress_mpa_proxy",
+            pre_peak_drop_count=len(pre),
+            post_peak_drop_count=len(events) - len(pre),
+            max_pre_peak_drop_ratio=max(pre, default=None),
+        )
+        features.update(
+            load_drop_count=len(events), max_drop_ratio=max((r for _, r in events), default=None)
+        )
+        if pre and max(pre) >= cfg.extraction.pre_peak_slip_drop_ratio:
+            flags.append(Flag.PRE_PEAK_LOAD_DROP)
     if cfg.stress_convention == "load_only":
         params["peak_load_n"] = max((r["load_n"] for r in rows if "load_n" in r), default=None)
         return features, flags
-    features.update(peak_stress_mpa=signal[peak], strain_at_peak=rows[peak].get("strain"))
+    if "stress_mpa" not in rows[0]:
+        return features, flags
+    stress_signal = [r["stress_mpa"] for r in rows]
+    peak = int(np.argmax(stress_signal))
+    features.update(peak_stress_mpa=stress_signal[peak], strain_at_peak=rows[peak].get("strain"))
     interval = cfg.extraction.strain_range
     if interval:
         points = [
-            (r["strain"], r[key])
+            (r["strain"], r["stress_mpa"])
             for r in rows[: peak + 1]
             if "strain" in r and interval[0] <= r["strain"] <= interval[1]
         ]

@@ -1,6 +1,6 @@
 import json
 import os
-from collections import Counter
+import re
 from pathlib import Path
 
 import yaml
@@ -51,7 +51,6 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
     if output.is_relative_to(directory) or db.is_relative_to(directory):
         raise ValueError("write targets must be outside the input directory")
     files = _snapshot(directory, cfg.file_glob)
-    stems = Counter(p.with_suffix("") for p in files)
     config_hash = digest(raw)
     combined = digest(
         json.dumps([config_hash, [(p.as_posix(), h) for p, h in files.items()]]).encode()
@@ -71,18 +70,44 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                 len(files),
             )
             if noop:
-                return {
-                    "batch_id": batch,
-                    "dataset_id": cfg.dataset_id,
-                    "skipped_noop": True,
-                    "row_count": len(files),
-                }
+                existing_paths = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT c.normalized_channels_path FROM curve_records c "
+                        "JOIN experiment_records e ON e.record_id = c.record_id "
+                        "WHERE e.dataset_id=?",
+                        (cfg.dataset_id,),
+                    )
+                    if r[0]
+                ]
+                missing_artifacts = [
+                    p
+                    for p in existing_paths
+                    if not (root / p).is_file() and not (db.parent / p).is_file()
+                ]
+                if not missing_artifacts:
+                    return {
+                        "batch_id": batch,
+                        "dataset_id": cfg.dataset_id,
+                        "skipped_noop": True,
+                        "row_count": len(files),
+                    }
+                # Normalized artifacts were lost on disk; force a clean rebuild batch.
+                batch, _ = begin_batch(
+                    conn,
+                    cfg,
+                    cfg.data_modality,
+                    CURVE_IMPORTER_VERSION,
+                    directory,
+                    combined,
+                    config_hash,
+                    len(files),
+                    force=True,
+                )
             conn.execute("PRAGMA defer_foreign_keys=ON")
+            seen_targets: set[Path] = set()
             for rel, checksum in files.items():
-                stem = rel.with_suffix("")
-                source_id = (
-                    stem if stems[stem] == 1 and len(rel.suffixes) <= 1 else rel
-                ).as_posix()
+                source_id = rel.as_posix()
                 rid = f"{cfg.dataset_id}::{source_id}"
                 old = conn.execute(
                     "SELECT source_file_rel FROM curve_records WHERE record_id=?", (rid,)
@@ -97,13 +122,13 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                     raise ValueError("curve input changed during import")
                 rows = normalize_channels(data, cfg)
                 features, flags = extract_curve_features(rows, cfg)
-                # Batch-specific paths never overwrite the last committed snapshot on rollback.
-                target = (
-                    output
-                    / batch
-                    / rel.parent
-                    / (rel.stem + ".csv" if stems[stem] == 1 else rel.name + ".csv")
-                )
+                # Collision-free batch-scoped filename derived from full relative path + hash.
+                safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", rel.name)
+                rel_tag = digest(source_id.encode("utf-8"))[:12]
+                target = output / batch / rel.parent / f"{safe_name}__{rel_tag}.csv"
+                if target in seen_targets:
+                    raise ValueError(f"normalized channel target collision: {target}")
+                seen_targets.add(target)
                 artifact, channel_hash = write_normalized_channels_atomic(
                     target, rows, project_root=root
                 )
