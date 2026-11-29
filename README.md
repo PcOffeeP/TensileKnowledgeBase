@@ -22,9 +22,12 @@ TensileKnowledgeBase/
 │   ├── DESIGN.md                  # 初步整体架构设计方案与表结构契约
 │   └── TODO.md                    # 阶段任务台账
 ├── src/tensile_kb/
-│   ├── cli.py                     # `tkb` 命令行入口 (init-db / doctor / schema-info / audit)
+│   ├── cli.py                     # `tkb` 命令行入口 (init-db / doctor / schema-info / audit / ingest / review)
 │   ├── audit.py                   # 只读全库不变量与 docs/results 合规审计器
+│   ├── review.py                  # 只读复核队列查询（隔离合成样本）与人工裁决追加写入
 │   ├── config.py                  # 配置、外部只读源与产物写路径白名单守卫
+│   ├── ingest/
+│   │   └── visual_csv.py          # 28 列真实/合成视觉 CSV 只读导入与 6 类自动提醒生成
 │   ├── domain/
 │   │   ├── enums.py               # 模态、应变方式、五态视觉标签、复核状态、自动标记与证据层级
 │   │   └── models.py              # Pydantic v2 领域契约与跨字段不变量校验
@@ -35,6 +38,7 @@ TensileKnowledgeBase/
 ├── tests/
 │   ├── test_bootstrap_and_contracts.py
 │   ├── test_migrations_and_audit.py
+│   ├── test_visual_ingest_and_review.py
 │   └── test_pr_workflow.py
 └── var/                           # 运行时主库 (tensile_kb.db) 与可重建索引目录（已被 Git 忽略）
 ```
@@ -52,11 +56,13 @@ uv sync --extra dev
 
 *(后续进入曲线处理、混合检索或 Neo4j 同步阶段时，可按需追加 `--extra curves`、`--extra rag`、`--extra kg`。)*
 
-### 2. 初始化 SQLite 唯一事实主库、环境自检与不变量审计
+### 2. 初始化 SQLite 唯一事实主库、导入视觉基线、复核与审计
 
 ```bash
 uv run tkb init-db
+uv run tkb ingest visual
 uv run tkb schema-info
+uv run tkb review list --limit 10
 uv run tkb doctor
 uv run tkb audit --strict
 ```
