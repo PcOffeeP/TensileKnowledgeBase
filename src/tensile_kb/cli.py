@@ -27,6 +27,7 @@ from tensile_kb.domain.enums import HumanVerdict
 from tensile_kb.ingest.curves import import_curves
 from tensile_kb.ingest.scalar_table import import_scalar_table
 from tensile_kb.ingest.visual_csv import import_visual_csv
+from tensile_kb.knowledge.sources import ingest_papers, ingest_standards
 from tensile_kb.review import list_review_records, record_human_verdict, show_review_record
 
 app = typer.Typer(
@@ -222,6 +223,32 @@ def _report(fn, as_json, *args, **kwargs):
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps(result, ensure_ascii=False, indent=None if as_json else 2))
+
+
+@ingest_app.command("standards")
+def cmd_standards(
+    file: Path | None = None,
+    include_draft: bool = False,
+    db: DbOption = None,
+    as_json: JsonOption = False,
+):
+    """Reconcile the complete standards summary snapshot."""
+    _report(ingest_standards, as_json, _target(db), file, include_draft)
+
+
+@ingest_app.command("papers")
+def cmd_papers(
+    manifest: Annotated[Path, typer.Option()],
+    papers_dir: Path | None = None,
+    extra_dir: list[Path] | None = None,
+    include_draft: bool = False,
+    db: DbOption = None,
+    as_json: JsonOption = False,
+):
+    """Reconcile the complete OA license manifest."""
+    _report(
+        ingest_papers, as_json, _target(db), manifest, papers_dir, extra_dir or None, include_draft
+    )
 
 
 @ingest_app.command("scalar")

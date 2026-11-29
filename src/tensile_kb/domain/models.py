@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import re
+from pathlib import PureWindowsPath
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tensile_kb.domain.enums import (
     AssertionKind,
@@ -380,6 +381,58 @@ class KnowledgeSourceContract(ReviewedSourceContract):
                 raise ValueError("规范化后的 DOI 不可为空")
         if self.fulltext_allowed and not self.license_note:
             raise ValueError("fulltext_allowed requires license_note")
+        return self
+
+
+class OAPaperEntryContract(ReviewedSourceContract):
+    source_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    doi: str = Field(min_length=1)
+    year: int = Field(ge=1900, le=2100)
+    material_class: str | None = None
+    license_note: str | None = None
+    fulltext_allowed: bool = Field(False, strict=True)
+    local_rel_path: str | None = None
+    expected_sha256: str | None = Field(None, pattern=SHA256_HEX_PATTERN)
+    review_status: ReviewStatus = ReviewStatus.DRAFT_UNVERIFIED
+    manual_summary: str | None = None
+
+    @field_validator("source_id", "expected_sha256", mode="before")
+    @classmethod
+    def _unpadded(cls, value):
+        if isinstance(value, str) and value != value.strip():
+            raise ValueError("unexpected surrounding whitespace")
+        return value
+
+    @field_validator("local_rel_path", mode="before")
+    @classmethod
+    def _portable_path(cls, value):
+        if isinstance(value, str) and (
+            re.search(r'[\\\\<>:"|?*\x00-\x1f]', value)
+            or any(
+                not p or p.endswith(".") or p != p.strip() or PureWindowsPath(p).is_reserved()
+                for p in value.split("/")
+            )
+        ):
+            raise ValueError("expected portable relative local_rel_path")
+        return value
+
+    @model_validator(mode="after")
+    def _license_gate(self):
+        self.doi = self.doi.lower()
+        if self.fulltext_allowed and not (self.license_note and self.local_rel_path):
+            raise ValueError("fulltext_allowed requires license_note and local_rel_path")
+        return self
+
+
+class OAPaperManifestContract(ContractBase):
+    papers: list[OAPaperEntryContract]
+
+    @model_validator(mode="after")
+    def _unique_entries(self):
+        for key in ("source_id", "doi"):
+            if len({getattr(p, key) for p in self.papers}) != len(self.papers):
+                raise ValueError(f"duplicate {key}")
         return self
 
 

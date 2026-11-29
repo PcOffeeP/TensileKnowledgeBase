@@ -29,6 +29,7 @@ TensileKnowledgeBase/
 │   ├── config.py                  # 配置、外部只读源与产物写路径白名单守卫
 │   ├── datasets/                  # 声明式标量/曲线数据集配置契约与 CSV/XLSX 只读读取器
 │   ├── curves/                    # 曲线通道单位归一化、原子落盘与描述性特征提取引擎
+│   ├── knowledge/                 # 标准摘要与 OA 论文许可门禁导入、章节/三线表切块器（惰性加载 PyMuPDF）
 │   ├── ingest/
 │   │   ├── visual_csv.py          # 28 列真实/合成视觉 CSV 只读导入与 6 类自动提醒生成
 │   │   ├── scalar_table.py        # 工艺-标量性能表隔离导入器（仅写 scalar_benchmarks）
@@ -40,11 +41,15 @@ TensileKnowledgeBase/
 │       ├── migrations/
 │       │   └── 0001_initial_core.sql  # SQLite 唯一事实主库基线 DDL（含复合外键、CHECK 与部分唯一索引）
 │       └── connection.py          # 数据库连接、顺序迁移、校验和与迁移前备份
+├── scripts/
+│   ├── sync_and_clean.sh          # 主线同步与已合并干净 worktree 清理
+│   └── compare_docling_pymupdf.py # 可选 Docling vs PyMuPDF 局部对照脚本（仅写 var/reports/）
 ├── tests/
 │   ├── test_bootstrap_and_contracts.py
 │   ├── test_migrations_and_audit.py
 │   ├── test_visual_ingest_and_review.py
 │   ├── test_curves_and_scalar.py
+│   ├── test_sources_and_chunking.py
 │   └── test_pr_workflow.py
 └── var/                           # 运行时主库 (tensile_kb.db) 与可重建索引目录（已被 Git 忽略）
 ```
@@ -67,11 +72,14 @@ uv sync --extra dev
 ```bash
 uv run tkb init-db
 uv run tkb ingest visual
+uv run tkb ingest standards
 uv run tkb schema-info
 uv run tkb review list --limit 10
 uv run tkb doctor
 uv run tkb audit --strict
 ```
+
+*(具备许可的 OA 论文清单参考 `config/datasets/oa_papers_manifest.example.yaml`，装好 `--extra rag` 后运行 `uv run tkb ingest papers --manifest <清单.yaml>` 即可完成正文与三线表切片入库。)*
 
 ### 3. 运行离线契约、迁移与审计测试
 
