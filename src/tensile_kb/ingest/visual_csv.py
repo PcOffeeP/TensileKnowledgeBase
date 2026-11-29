@@ -96,8 +96,22 @@ def _check_manifest(path, digest, header, ids, rows):
     if path is None:
         raise ValueError("Synthetic visual CSV requires a manifest")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))["validation_dataset"]
+        root = json.loads(path.read_text(encoding="utf-8"))
+        data = root["validation_dataset"]
+        items = root["items"]
         labels, members, directory = data["labels"], data["member_ids"], data["video_directory"]
+        if (
+            not isinstance(items, list)
+            or len(items) != len(ids)
+            or any(
+                not isinstance(it, dict)
+                or not isinstance(it.get("id"), str)
+                or not isinstance(it.get("video_path"), str)
+                for it in items
+            )
+        ):
+            raise ValueError("Synthetic manifest items do not match CSV")
+        item_paths = {it["id"]: it["video_path"].strip() for it in items}
         if (
             labels["sha256"] != digest
             or type(labels["row_count"]) is not int
@@ -106,10 +120,13 @@ def _check_manifest(path, digest, header, ids, rows):
             or not isinstance(members, list)
             or len(members) != len(ids)
             or set(members) != set(ids)
+            or len(item_paths) != len(ids)
+            or set(item_paths) != set(ids)
             or not isinstance(directory, str)
             or not directory.strip()
             or any(
                 row["video_path"].strip() != f"{directory.rstrip('/')}/{key}.mp4"
+                or item_paths[key] != row["video_path"].strip()
                 for key, row in zip(ids, rows, strict=True)
             )
         ):
@@ -271,6 +288,15 @@ def _store_batch(conn, batch):
     materials, states, codes = Counter(), Counter(), Counter()
     flagged = 0
     for record, sample, flags in batch.rows:
+        existing_video = conn.execute(
+            "SELECT video_rel_path FROM visual_samples WHERE record_id=?",
+            (record.record_id,),
+        ).fetchone()
+        if existing_video and existing_video[0] != sample.video_rel_path:
+            raise ValueError(
+                f"Sample identity conflict for {record.record_id}: "
+                f"existing video_rel_path={existing_video[0]!r} != {sample.video_rel_path!r}"
+            )
         _store_model(
             conn,
             "experiment_records",
@@ -280,7 +306,7 @@ def _store_batch(conn, batch):
         columns = [
             "raw_row_json" if k == "raw_row" else k
             for k in VisualSampleContract.model_fields
-            if k not in {"record_id", "data_modality"}
+            if k not in {"record_id", "data_modality", "video_rel_path"}
         ]
         _store_model(
             conn,

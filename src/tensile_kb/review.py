@@ -36,7 +36,7 @@ def list_review_records(
         (SELECT count(*) FROM validity_reviews WHERE record_id=e.record_id AND entry_kind='human_verdict') AS human_verdict_count,
         (SELECT json_group_array(flag_code) FROM (SELECT flag_code FROM validity_reviews WHERE record_id=e.record_id AND entry_kind='auto_flag' ORDER BY flag_code,rule_version)) AS auto_flags
         FROM experiment_records e LEFT JOIN validity_reviews h ON h.rowid=(SELECT rowid FROM validity_reviews
-        WHERE record_id=e.record_id AND entry_kind='human_verdict' ORDER BY created_at DESC,rowid DESC LIMIT 1)"""
+        WHERE record_id=e.record_id AND entry_kind='human_verdict' ORDER BY rowid DESC LIMIT 1)"""
     if conditions:
         sql += " WHERE " + " AND ".join(conditions)
     sql += " ORDER BY e.record_id"
@@ -71,7 +71,7 @@ def show_review_record(db_path: Path, record_id: str):
         reviews = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM validity_reviews WHERE record_id=? ORDER BY created_at,rowid",
+                "SELECT * FROM validity_reviews WHERE record_id=? ORDER BY rowid ASC",
                 (record_id,),
             )
         ]

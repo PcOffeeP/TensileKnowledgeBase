@@ -91,9 +91,13 @@ def manifest(path, csv_path, **changes):
         "member_ids": ["v"],
         "video_directory": "videos",
     }
+    items = [{"id": "v", "video_path": "videos/v.mp4"}]
     for key, val in changes.items():
-        (data["labels"] if key in data["labels"] else data)[key] = val
-    path.write_text(json.dumps({"validation_dataset": data}))
+        if key == "items":
+            items = val
+        else:
+            (data["labels"] if key in data["labels"] else data)[key] = val
+    path.write_text(json.dumps({"validation_dataset": data, "items": items}))
     return path
 
 
@@ -253,6 +257,7 @@ def test_bad_csv(tmp_path, bad):
         {"columns": HEADER[::-1]},
         {"member_ids": ["wrong"]},
         {"video_directory": "wrong"},
+        {"items": [{"id": "v", "video_path": "videos/tampered.mp4"}]},
     ],
 )
 def test_bad_manifest(tmp_path, changes):
@@ -358,6 +363,61 @@ def test_reimport_reverted_csv_snapshot_is_not_skipped(tmp_path):
     csv_file(source, v1)
     assert not cli(*ingest)[0]["skipped_noop"]
     assert cli("review", "show", REAL, "--db", db)["record"]["material_class"] == "金属"
+
+
+def test_reimport_rejects_video_path_replacement_for_same_id(tmp_path):
+    db = tmp_path / "conflict.db"
+    source = tmp_path / "real.csv"
+    ingest = ["ingest", "visual", "--db", db, "--source", "real", "--real-csv", source]
+
+    csv_file(source, [row(id="v", video_path="run-a/v.mp4")])
+    cli(*ingest)
+    cli(
+        "review",
+        "decide",
+        REAL,
+        "--db",
+        db,
+        "--verdict",
+        "valid",
+        "--reviewer",
+        "tester",
+        "--rationale",
+        "verified run-a",
+    )
+
+    # Replacing video_path under the same record ID must fail atomically so old verdict never binds to new video.
+    csv_file(source, [row(id="v", video_path="run-b/v.mp4", 材料类型="金属")])
+    res = invoke(*ingest)
+    assert res.exit_code != 0
+    assert "Sample identity conflict" in res.output
+    detail = cli("review", "show", REAL, "--db", db)
+    assert detail["visual_sample"]["video_rel_path"] == "run-a/v.mp4"
+    assert detail["effective_human_verdict"] == "valid"
+
+
+def test_effective_verdict_uses_monotonic_sequence_not_wall_clock(tmp_path):
+    db = tmp_path / "clock.db"
+    source = tmp_path / "real.csv"
+    csv_file(source, [row()])
+    cli("ingest", "visual", "--db", db, "--source", "real", "--real-csv", source)
+
+    decide = ["review", "decide", REAL, "--db", db, "--reviewer", "tester", "--rationale", "check"]
+    cli(*decide, "--verdict", "valid")
+    # Simulate clock skew where the earlier verdict has a future created_at timestamp.
+    with sqlite_session(db) as conn:
+        conn.execute(
+            "UPDATE validity_reviews SET created_at='2099-01-01T00:00:00Z' "
+            "WHERE review_id=?",
+            (f"human::{REAL}::0001",),
+        )
+    cli(*decide, "--verdict", "invalid")
+
+    show = cli("review", "show", REAL, "--db", db)
+    listing = cli("review", "list", "--db", db)
+    assert show["effective_human_verdict"] == "invalid"
+    assert [v["human_verdict"] for v in show["human_verdicts"]] == ["valid", "invalid"]
+    assert listing["records"][0]["effective_human_verdict"] == "invalid"
 
 
 def test_sibling_acceptance(tmp_path):
