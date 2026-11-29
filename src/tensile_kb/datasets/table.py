@@ -16,20 +16,20 @@ def _read_xlsx_cells(data: bytes, sheet_name: str | None, header_row: int) -> li
         val_sheet.reset_dimensions()
         cells = list(val_sheet.values)
 
-    # Detect uncached formula cells (where data_only=True yields None for a '=...' formula)
-    # so trailing formula rows are never silently trimmed as blank lines.
+    # Detect uncached formula cells (standard '=...' and ArrayFormula where data_type == 'f'
+    # but data_only=True yields None) so formula rows are never silently dropped or misread.
     with closing(
         openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=False)
     ) as raw_book:
         raw_sheet = raw_book[sheet_name] if sheet_name else raw_book.active
         raw_sheet.reset_dimensions()
-        raw_cells = list(raw_sheet.values)
+        raw_rows = list(raw_sheet.iter_rows(values_only=False))
 
-    for idx in range(header_row + 1, max(len(cells), len(raw_cells))):
+    for idx in range(header_row, max(len(cells), len(raw_rows))):
         val_row = cells[idx] if idx < len(cells) else ()
-        raw_row = raw_cells[idx] if idx < len(raw_cells) else ()
-        for col_idx, raw_val in enumerate(raw_row):
-            if isinstance(raw_val, str) and raw_val.startswith("="):
+        raw_row = raw_rows[idx] if idx < len(raw_rows) else ()
+        for col_idx, cell in enumerate(raw_row):
+            if getattr(cell, "data_type", None) == "f":
                 cached = val_row[col_idx] if col_idx < len(val_row) else None
                 if cached is None:
                     raise ValueError(

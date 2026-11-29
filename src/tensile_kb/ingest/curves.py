@@ -163,12 +163,12 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                 source_id = rel.as_posix()
                 rid = f"{cfg.dataset_id}::{source_id}"
                 old = conn.execute(
-                    "SELECT source_file_rel, file_sha256 FROM curve_records WHERE record_id=?",
+                    "SELECT source_file_rel, file_sha256, source_sheet FROM curve_records WHERE record_id=?",
                     (rid,),
                 ).fetchone()
                 if old and old[0] != rel.as_posix():
                     raise ValueError("source file identity changed")
-                if old and old[1] != checksum:
+                if old and (old[1] != checksum or old[2] != cfg.sheet_name):
                     has_human = (
                         conn.execute(
                             "SELECT 1 FROM validity_reviews "
@@ -177,9 +177,17 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                         ).fetchone()
                         is not None
                     )
-                    if has_human:
+                    has_kg = (
+                        conn.execute(
+                            "SELECT 1 FROM kg_assertions WHERE experiment_record_id=? LIMIT 1",
+                            (rid,),
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_human or has_kg:
                         raise ValueError(
-                            f"Cannot overwrite curve source content for {rid} with existing human verdict"
+                            f"Cannot overwrite curve source content or sheet for {rid} "
+                            "with existing human verdict or KG assertion"
                         )
                 source = (directory / rel).resolve()
                 if not source.is_relative_to(directory):

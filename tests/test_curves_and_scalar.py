@@ -586,7 +586,7 @@ def test_xlsx_short_optional_row_padding_and_uncached_formula_rejection(tmp_path
     with sqlite_session(db, readonly=True) as conn:
         assert conn.execute("SELECT COUNT(*) FROM scalar_benchmarks").fetchone()[0] == 2
 
-    # Replacing row 2 with uncached formulas must fail closed rather than dropping row 2 as blank.
+    # Replacing row 2 with uncached formulas (standard or ArrayFormula) must fail closed.
     book2 = xl.Workbook()
     ws2 = book2.active
     ws2.append(["temperature", "strength", "note"])
@@ -594,5 +594,109 @@ def test_xlsx_short_optional_row_padding_and_uncached_formula_rejection(tmp_path
     ws2.append(["=350+30", "=90+5"])
     book2.save(source)
     cli("ingest", "scalar", "--config", cfg_path, "--file", source, "--db", db, ok=False)
+
+    from openpyxl.worksheet.formula import ArrayFormula
+
+    book3 = xl.Workbook()
+    ws3 = book3.active
+    ws3.append(["temperature", "strength", "note"])
+    ws3.append([350, 90, "ok"])
+    ws3["A3"] = ArrayFormula("A3", "=SUM(350,30)")
+    ws3["B3"] = 95
+    book3.save(source)
+    cli("ingest", "scalar", "--config", cfg_path, "--file", source, "--db", db, ok=False)
     with sqlite_session(db, readonly=True) as conn:
         assert conn.execute("SELECT COUNT(*) FROM scalar_benchmarks").fetchone()[0] == 2
+
+
+@pytest.mark.curves
+def test_kg_bound_curve_and_same_xlsx_sheet_switch_are_protected(tmp_path):
+    pytest.importorskip("numpy")
+    xl = pytest.importorskip("openpyxl")
+    inputs, outputs, db, config = (
+        tmp_path / "inputs",
+        tmp_path / "out",
+        tmp_path / "kb.db",
+        tmp_path / "cfg.yaml",
+    )
+    inputs.mkdir()
+    wb = xl.Workbook()
+    s1 = wb.active
+    s1.title = "Sheet1"
+    s1.append(["strain", "stress"])
+    for eps, sig in [(0.0005, 2), (0.001, 4), (0.0015, 6), (0.002, 8), (0.0025, 10), (0.02, 90)]:
+        s1.append([eps, sig])
+    s2 = wb.create_sheet("Sheet2")
+    s2.append(["strain", "stress"])
+    for eps, sig in [(0.0005, 5), (0.001, 10), (0.0015, 15), (0.002, 20), (0.0025, 25), (0.02, 200)]:
+        s2.append([eps, sig])
+    xlsx_path = inputs / "specimen.xlsx"
+    wb.save(xlsx_path)
+
+    cfg = yaml.safe_load(PEEK.read_bytes())
+    cfg.update(file_format="xlsx", file_glob="*.xlsx", sheet_name="Sheet1")
+    config.write_text(yaml.safe_dump(cfg))
+    args = [
+        "ingest",
+        "curves",
+        "--config",
+        config,
+        "--input-dir",
+        inputs,
+        "--channels-dir",
+        outputs,
+        "--db",
+        db,
+    ]
+    cli(*args)
+
+    # Bind a KG experimental_observation WITHOUT any human_verdict.
+    rid = "zenodo.15462543::specimen.xlsx"
+    with sqlite_session(db) as conn:
+        conn.execute(
+            "INSERT INTO kg_entities(entity_id, category, canonical_name) "
+            "VALUES ('e_mat', 'material_process', 'PEEK'), ('e_feat', 'curve_feature', 'peak_stress')"
+        )
+        conn.execute(
+            "INSERT INTO kg_assertions("
+            "assertion_id, subject_id, predicate, object_id, assertion_kind, "
+            "experiment_record_id, record_origin, evidence_locator, evidence_quote, "
+            "review_status, reviewer"
+            ") VALUES ("
+            "'a1', 'e_mat', 'exhibits', 'e_feat', 'experimental_observation', "
+            "?, 'public_dataset', 'Sheet1', 'peak=90 MPa', 'human_approved', 'tester'"
+            ")",
+            (rid,),
+        )
+
+    # 1) Switching sheet_name inside the SAME XLSX file (identical file_sha256) must fail closed.
+    cfg["sheet_name"] = "Sheet2"
+    config.write_text(yaml.safe_dump(cfg))
+    cli(*args, ok=False)
+    with sqlite_session(db, readonly=True) as conn:
+        sheet, peak = conn.execute(
+            "SELECT source_sheet, peak_stress_mpa FROM curve_records WHERE record_id=?", (rid,)
+        ).fetchone()
+        assert sheet == "Sheet1"
+        assert peak == pytest.approx(90.0)
+
+    # 2) Same sheet_name + same bytes with tweaked extraction config still re-extracts cleanly.
+    cfg["sheet_name"] = "Sheet1"
+    cfg["extraction"] = {"strain_range": [0.0005, 0.002]}
+    config.write_text(yaml.safe_dump(cfg))
+    cli(*args)
+
+    # 3) Replacing source bytes on a KG-bound curve (without human_verdict) must also fail closed.
+    wb2 = xl.Workbook()
+    ws = wb2.active
+    ws.title = "Sheet1"
+    ws.append(["strain", "stress"])
+    for eps, sig in [(0.0005, 9), (0.001, 18), (0.0015, 27), (0.002, 36), (0.0025, 45), (0.02, 300)]:
+        ws.append([eps, sig])
+    wb2.save(xlsx_path)
+    cli(*args, ok=False)
+    with sqlite_session(db, readonly=True) as conn:
+        peak = conn.execute(
+            "SELECT peak_stress_mpa FROM curve_records WHERE record_id=?", (rid,)
+        ).fetchone()[0]
+        assert peak == pytest.approx(90.0)
