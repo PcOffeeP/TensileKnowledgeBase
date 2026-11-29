@@ -48,6 +48,12 @@ class CurveRuleStatus(StrEnum):
     RULE_FRAMEWORK_PENDING_DATA = "rule_framework_pending_data"
 
 
+class CurveAutoFlagCode(StrEnum):
+    PRE_PEAK_LOAD_DROP = "curve_pre_peak_load_drop"
+    LOW_LINEAR_R2 = "curve_low_linear_r2"
+    INSUFFICIENT_FIT_POINTS = "curve_insufficient_fit_points"
+
+
 class VisualAutoFlagCode(StrEnum):
     CLAMPING_SLIP = "clamping_slip"
     GRIP_REGION_FAILURE = "grip_region_failure"

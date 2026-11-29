@@ -1,0 +1,14 @@
+# Example column labels: verify against the source sheet before importing.
+dataset_id: framework.gbt228.1
+name: "GB/T 228.1 pending-data framework"
+source_uri: "template:framework.gbt228.1"
+standard_code: "GB/T 228.1"
+material_class: "金属"
+rule_status: rule_framework_pending_data
+strain_method: extensometer
+stress_convention: engineering
+columns:
+  strain: {source_column: strain, unit: ratio}
+  stress_mpa: {source_column: stress, unit: MPa}
+extraction:
+  strain_range: [0.0005, 0.0020]

@@ -1,0 +1,14 @@
+# Example column labels: verify against the source sheet before importing.
+dataset_id: framework.c1273
+name: "ASTM C1273 pending-data framework"
+source_uri: "template:framework.c1273"
+standard_code: "ASTM C1273"
+material_class: "陶瓷"
+rule_status: rule_framework_pending_data
+strain_method: extensometer
+stress_convention: engineering
+columns:
+  strain: {source_column: strain, unit: ratio}
+  stress_mpa: {source_column: stress, unit: MPa}
+extraction:
+  strain_range: [0.0002, 0.0010]

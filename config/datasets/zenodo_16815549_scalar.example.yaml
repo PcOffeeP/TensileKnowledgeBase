@@ -1,0 +1,11 @@
+# Example column labels: verify against the source sheet before importing.
+dataset_id: zenodo.16815549
+name: Process and tensile property benchmark
+origin: public_dataset
+source_uri: https://doi.org/10.5281/zenodo.16815549
+source_doi: 10.5281/zenodo.16815549
+material_class: "高分子"
+process_param_columns:
+  temperature_c: {source_column: temperature}
+metric_columns:
+  tensile_strength_mpa: {source_column: strength}
