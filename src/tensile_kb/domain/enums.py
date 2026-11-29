@@ -43,8 +43,18 @@ class StressConvention(StrEnum):
 class CurveRuleStatus(StrEnum):
     """曲线特征规则验证状态（区分公开实测已验证与待实测数据补充的标准规则框架）."""
 
+    EXTRACTED_DESCRIPTIVE = "extracted_descriptive"
     VERIFIED_EMPIRICAL = "verified_empirical"
     RULE_FRAMEWORK_PENDING_DATA = "rule_framework_pending_data"
+
+
+class VisualAutoFlagCode(StrEnum):
+    CLAMPING_SLIP = "clamping_slip"
+    GRIP_REGION_FAILURE = "grip_region_failure"
+    VIDEO_QUALITY_ANOMALY = "video_quality_anomaly"
+    OUT_OF_GAUGE_FRACTURE = "out_of_gauge_fracture"
+    EXPLOSIVE_FRACTURE = "explosive_fracture"
+    UNREADABLE_ANNOTATION = "unreadable_annotation"
 
 
 class AutoReviewStatus(StrEnum):

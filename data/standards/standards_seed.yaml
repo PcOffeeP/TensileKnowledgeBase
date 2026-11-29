@@ -6,6 +6,7 @@ standards:
   - source_id: "std_gbt_228_1_2021"
     standard_code: "GB/T 228.1"
     standard_version: "2021"
+    year: 2021
     title: "金属材料 拉伸试验 第1部分：室温试验方法"
     material_class: "金属"
     review_status: "draft_unverified"
@@ -15,6 +16,7 @@ standards:
   - source_id: "std_gbt_1040_1_2018"
     standard_code: "GB/T 1040.1"
     standard_version: "2018"
+    year: 2018
     title: "塑料 拉伸性能的测定 第1部分：总则"
     material_class: "高分子"
     review_status: "draft_unverified"
@@ -24,6 +26,7 @@ standards:
   - source_id: "std_iso_527_2_2012"
     standard_code: "ISO 527-2"
     standard_version: "2012"
+    year: 2012
     title: "Plastics — Determination of tensile properties — Part 2: Test conditions for moulding and extrusion plastics"
     material_class: "高分子"
     review_status: "draft_unverified"
@@ -33,6 +36,7 @@ standards:
   - source_id: "std_gbt_3354_2014"
     standard_code: "GB/T 3354"
     standard_version: "2014"
+    year: 2014
     title: "定向纤维增强聚合物基复合材料拉伸性能试验方法"
     material_class: "复材"
     review_status: "draft_unverified"
@@ -42,6 +46,7 @@ standards:
   - source_id: "std_iso_6892_1_2019"
     standard_code: "ISO 6892-1"
     standard_version: "2019"
+    year: 2019
     title: "Metallic materials — Tensile testing — Part 1: Method of test at room temperature"
     material_class: "金属"
     review_status: "draft_unverified"
@@ -51,6 +56,7 @@ standards:
   - source_id: "std_astm_e8_e8m"
     standard_code: "ASTM E8/E8M"
     standard_version: "24"
+    year: 2024
     title: "Standard Test Methods for Tension Testing of Metallic Materials"
     material_class: "金属"
     review_status: "draft_unverified"
@@ -60,6 +66,7 @@ standards:
   - source_id: "std_astm_d638"
     standard_code: "ASTM D638"
     standard_version: "22"
+    year: 2022
     title: "Standard Test Method for Tensile Properties of Plastics"
     material_class: "高分子"
     review_status: "draft_unverified"
@@ -69,6 +76,7 @@ standards:
   - source_id: "std_astm_d3039"
     standard_code: "ASTM D3039/D3039M"
     standard_version: "17"
+    year: 2017
     title: "Standard Test Method for Tensile Properties of Polymer Matrix Composite Materials"
     material_class: "复材"
     review_status: "draft_unverified"
@@ -78,6 +86,7 @@ standards:
   - source_id: "std_astm_c1273"
     standard_code: "ASTM C1273"
     standard_version: "18"
+    year: 2018
     title: "Standard Test Method for Tensile Strength of Monolithic Advanced Ceramics at Ambient Temperatures"
     material_class: "陶瓷"
     review_status: "draft_unverified"
