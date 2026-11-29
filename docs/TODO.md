@@ -38,7 +38,7 @@
 
 ### PR-2（TKB-01b）— 视觉 175 条基线幂等导入与人工复核闭环
 
-**状态：** 进行中（分支 `work/tkb-01b-visual-and-review`）
+**状态：** 已完成（2026-11-29，PR #3 已合并至 `main`；主库已正式入库 175 条视觉基线）
 
 #### 目标
 将 110 条真实 + 65 条 Blender 几何合成视觉标注只读导入 SQLite，并跑通 6 类自动提醒与人工复核 CLI 闭环。
@@ -54,17 +54,20 @@
 
 ### PR-3（TKB-01c）— 标量表隔离导入与公开实测曲线特征引擎
 
-**状态：** 待处理
+**状态：** 进行中（分支 `work/tkb-01c-curves-and-scalar`）
 
 #### 目标
-完成 188 组工艺标量表隔离导入，以及 30~50 条公开 PEEK / PEEK-CF 实测曲线的声明式导入、规范化通道原子落盘与可复算特征提取。
+完成 188 组工艺标量表隔离导入能力，以及公开 PEEK / PEEK-CF 实测曲线的声明式导入、规范化通道原子落盘、可复算特征提取与金属/陶瓷规则框架。
 
-#### 下一步
-- [ ] 下载 Zenodo `15462543`、FRADDCO `18496443 / 18496444 / 18496449` 曲线至 `data/raw/public_curves/` 及 `16815549` 标量表至 `data/raw/scalar_benchmarks/`。
-- [ ] 实现 `ingest/scalar_table.py`（含 `raw_row_json`）与 `config/datasets/*.yaml` 驱动的曲线导入 + `curves/extract.py`（描述性斜率/峰值/突降提取，保留金属 `GB/T 228.1` 与陶瓷 `ASTM C1273` 规则框架）。
+#### 关键改动
+- [x] 实现声明式数据集配置契约（`src/tensile_kb/datasets/`）及 4 份模板 YAML（含金属 `GB/T 228.1` 与陶瓷 `ASTM C1273` 的 `rule_framework_pending_data` 规则框架、Zenodo `16815549` 与 `15462543` 示例映射）。
+- [x] 实现 `ingest/scalar_table.py`（CSV/XLSX 只读解析、保留 `raw_row_json`、严格隔离至 `scalar_benchmarks`）与 `curves/{channels,extract}.py` + `ingest/curves.py`（单位归一化、原子落盘与 SHA-256、限定峰前应变窗口 OLS 斜率、峰值应力、离散载荷突降、3 类曲线 `auto_flag` 及失败清理）。
+- [x] 接入 `tkb ingest scalar` / `tkb ingest curves` CLI，按惰性导入严格隔离可选依赖，补齐 `core-dev` 与 `curves-dev` 双层回归测试。
+- [ ] 待下载 Zenodo `15462543`、FRADDCO `18496443 / 18496444 / 18496449` 实测曲线与 `16815549` 标量表至 `data/raw/` 后，核对原始表头并执行真实数据验收导入。
 
 #### 完成标准
-- [ ] 188 组标量零串表；合成曲线回归精度通过，`crosshead`/`load_only` 拦截生效；30~50 条实测曲线输出逐文件质检报告。
+- [x] 合成夹具在 `core-dev`（无 numpy/openpyxl）与 `curves-dev` 双环境下全绿；`crosshead`/`load_only`/标量零串表/人工裁决保留/回滚零孤立文件验证通过。
+- [ ] 真实 Zenodo 188 组标量与 30~50 条 PEEK/PEEK-CF 实测曲线下载就绪后完成真实验收导入。
 
 ---
 

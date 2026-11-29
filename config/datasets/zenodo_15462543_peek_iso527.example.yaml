@@ -1,0 +1,15 @@
+# Example column labels: verify against the source sheet before importing.
+dataset_id: zenodo.15462543
+name: "ISO 527-2 pure PEEK"
+source_uri: "https://doi.org/10.5281/zenodo.15462543"
+standard_code: "ISO 527-2"
+material_class: "高分子"
+material_grade: PEEK
+rule_status: extracted_descriptive
+strain_method: dic_2d
+stress_convention: engineering
+columns:
+  strain: {source_column: strain, unit: ratio}
+  stress_mpa: {source_column: stress, unit: MPa}
+extraction:
+  strain_range: [0.0005, 0.0025]
