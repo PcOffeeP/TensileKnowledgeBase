@@ -10,8 +10,10 @@ from dataclasses import asdict
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
+from zipfile import BadZipFile
 
 import typer
+import yaml
 
 from tensile_kb.audit import AuditCheck, run_audit
 from tensile_kb.config import (
@@ -22,6 +24,8 @@ from tensile_kb.config import (
 )
 from tensile_kb.db.connection import SCHEMA_VERSION, init_database, list_table_counts
 from tensile_kb.domain.enums import HumanVerdict
+from tensile_kb.ingest.curves import import_curves
+from tensile_kb.ingest.scalar_table import import_scalar_table
 from tensile_kb.ingest.visual_csv import import_visual_csv
 from tensile_kb.review import list_review_records, record_human_verdict, show_review_record
 
@@ -212,10 +216,35 @@ def _target(db):
 def _report(fn, as_json, *args, **kwargs):
     try:
         result = fn(*args, **kwargs)
-    except (ValueError, LookupError, OSError, sqlite3.Error, csv.Error) as exc:
+    except (
+        ValueError, LookupError, OSError, sqlite3.Error, csv.Error, yaml.YAMLError, ImportError, BadZipFile
+    ) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps(result, ensure_ascii=False, indent=None if as_json else 2))
+
+
+@ingest_app.command("scalar")
+def ingest_scalar(
+    config: Annotated[Path, typer.Option()],
+    file: Annotated[Path, typer.Option()],
+    db: DbOption = None,
+    as_json: JsonOption = False,
+):
+    """Import a process–property table without creating experiment records."""
+    _report(import_scalar_table, as_json, _target(db), config, file)
+
+
+@ingest_app.command("curves")
+def ingest_curves(
+    config: Annotated[Path, typer.Option()],
+    input_dir: Annotated[Path, typer.Option()],
+    channels_dir: Path | None = None,
+    db: DbOption = None,
+    as_json: JsonOption = False,
+):
+    """Normalize measured curves and extract descriptive features."""
+    _report(import_curves, as_json, _target(db), config, input_dir, channels_dir)
 
 
 @ingest_app.command("visual")

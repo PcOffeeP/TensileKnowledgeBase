@@ -1,0 +1,322 @@
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+from typer.testing import CliRunner
+
+from tensile_kb.cli import app
+from tensile_kb.db.connection import sqlite_session
+
+TEMPLATES = Path(__file__).resolve().parents[1] / "config/datasets"
+SCALAR = TEMPLATES / "zenodo_16815549_scalar.example.yaml"
+PEEK = TEMPLATES / "zenodo_15462543_peek_iso527.example.yaml"
+
+
+def cli(*args, ok=True):
+    result = CliRunner().invoke(app, list(map(str, args)))
+    assert (result.exit_code == 0) == ok, (result.output, result.exception)
+    return result.output
+
+
+def test_templates():
+    from tensile_kb.datasets.config import load_curve_dataset_config, load_scalar_dataset_config
+
+    assert load_scalar_dataset_config(SCALAR).source_doi.endswith("16815549")
+    for file in [
+        PEEK,
+        TEMPLATES / "rule_framework_metal_gbt228_1.yaml",
+        TEMPLATES / "rule_framework_ceramic_astm_c1273.yaml",
+    ]:
+        cfg = load_curve_dataset_config(file)
+        assert cfg.rule_status == (
+            "extracted_descriptive" if file == PEEK else "rule_framework_pending_data"
+        )
+        for change in [{"data_modality": "paired_self_test"}, {"origin": "synthetic_geometry"}]:
+            with pytest.raises(ValueError):
+                type(cfg).model_validate(cfg.model_dump() | change)
+
+
+def test_scalar_integer_and_source_identity(tmp_path):
+    config, source, db = tmp_path / "config.yaml", tmp_path / "source.csv", tmp_path / "db"
+    cfg = yaml.safe_load(SCALAR.read_bytes())
+    cfg.update(
+        row_id_column="id",
+        process_param_columns={"cycle_count": {"source_column": "cycles", "value_type": "int"}},
+    )
+    config.write_text(yaml.safe_dump(cfg))
+    source.write_text("id,cycles,strength\na,9007199254740993,90\n")
+    args = ["ingest", "scalar", "--config", config, "--db", db, "--file"]
+    cli(*args, source)
+    other = tmp_path / "other.csv"
+    other.write_bytes(source.read_bytes())
+    cli(*args, other, ok=False)
+    source.write_text("id,cycles,strength\na,9,80\na,7,85\n")
+    cli(*args, source, ok=False)
+    with sqlite_session(db, readonly=True) as conn:
+        record = conn.execute("SELECT * FROM scalar_benchmarks").fetchone()
+        assert record["benchmark_id"] == "zenodo.16815549::a"
+        assert json.loads(record["process_params_json"]) == {"cycle_count": 9007199254740993}
+        assert conn.execute("SELECT COUNT(*) FROM ingest_batches").fetchone()[0] == 1
+
+
+def test_scalar_csv(tmp_path):
+    db, source = tmp_path / "kb.db", tmp_path / "table.csv"
+    source.write_text("temperature,strength,note\n350,95,样品\n", encoding="utf-8-sig")
+    args = ["ingest", "scalar", "--config", SCALAR, "--file", source, "--db", db, "--json"]
+    cli(*args)
+    cli(*args)
+    source.write_text("temperature\n3\n")
+    cli(*args, ok=False)
+    with sqlite_session(db, readonly=True) as c:
+        row = c.execute("SELECT * FROM scalar_benchmarks").fetchone()
+        assert json.loads(row["raw_row_json"])["note"] == "样品"
+        assert json.loads(row["reported_metrics_json"]) == {"tensile_strength_mpa": 95}
+        assert json.loads(row["process_params_json"]) == {"temperature_c": 350}
+        for table, n in [("experiment_records", 0), ("curve_records", 0), ("ingest_batches", 1)]:
+            assert c.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == n
+    cli("audit", "--db", db, "--strict")
+
+
+@pytest.mark.curves
+def test_curve_review_and_rollback(tmp_path):
+    pytest.importorskip("numpy")
+    db, inputs, outputs = tmp_path / "kb.db", tmp_path / "inputs", tmp_path / "channels"
+    inputs.mkdir()
+    source = inputs / "x.csv"
+    data = "strain,stress\n.0005,2\n.001,4\n.0015,6\n.002,8\n.0025,10\n.01,80\n.02,61\n.03,95\n.04,50\n"
+    source.write_text(data)
+    args = [
+        "ingest",
+        "curves",
+        "--config",
+        PEEK,
+        "--input-dir",
+        inputs,
+        "--channels-dir",
+        outputs,
+        "--db",
+        db,
+    ]
+    assert not json.loads(cli(*args))["skipped_noop"]
+    assert json.loads(cli(*args))["skipped_noop"]
+    with sqlite_session(db, readonly=True) as c:
+        r = c.execute("SELECT * FROM curve_records").fetchone()
+        assert r["linear_slope_mpa"] == pytest.approx(4000)
+        assert r["linear_r2"] > 0.9999 and r["slope_point_count"] == 5
+        assert r["peak_stress_mpa"] == 95 and r["load_drop_count"] == 2
+        assert r["max_drop_ratio"] == pytest.approx(45 / 95)
+        details = json.loads(r["feature_params_json"])
+        assert details["pre_peak_drop_count"] == details["post_peak_drop_count"] == 1
+        assert details["max_pre_peak_drop_ratio"] == pytest.approx(0.2)
+        assert r["rule_status"] == "extracted_descriptive"
+        path = Path(r["normalized_channels_path"])
+        assert not path.is_absolute()
+        assert (
+            hashlib.sha256((tmp_path / path).read_bytes()).hexdigest()
+            == r["normalized_channels_sha256"]
+        )
+        assert (
+            c.execute("SELECT flag_code FROM validity_reviews").fetchone()[0]
+            == "curve_pre_peak_load_drop"
+        )
+    cli(
+        "review",
+        "decide",
+        r["record_id"],
+        "--verdict",
+        "valid",
+        "--reviewer",
+        "A",
+        "--rationale",
+        "checked",
+        "--db",
+        db,
+    )
+    with sqlite_session(db, readonly=True) as c:
+        human = c.execute(
+            "SELECT review_id FROM validity_reviews WHERE entry_kind='human_verdict'"
+        ).fetchone()[0]
+    source.write_text(data.replace(".02,61", ".02,85").replace(".03,95", ".03,96"))
+    cli(*args)
+    with sqlite_session(db) as c:
+        assert [x[0] for x in c.execute("SELECT review_id FROM validity_reviews")] == [human]
+        assert c.execute("SELECT peak_stress_mpa FROM curve_records").fetchone()[0] == 96
+        c.execute(
+            "CREATE TRIGGER reject BEFORE INSERT ON curve_records BEGIN SELECT RAISE(ABORT,'fail'); END"
+        )
+    before = {p: p.read_bytes() for p in outputs.rglob("*.csv")}
+    (inputs / "another.csv").write_text(data)
+    cli(*args, ok=False)
+    assert {p: p.read_bytes() for p in outputs.rglob("*.csv")} == before
+    scalar = tmp_path / "scalar.csv"
+    scalar.write_text("temperature,strength\n350,95\n")
+    cli("ingest", "scalar", "--config", SCALAR, "--file", scalar, "--db", db)
+    cli("audit", "--strict", "--db", db)
+
+
+@pytest.mark.curves
+@pytest.mark.parametrize(
+    "template,mode",
+    [
+        ("rule_framework_metal_gbt228_1.yaml", "crosshead"),
+        ("rule_framework_ceramic_astm_c1273.yaml", "framework"),
+        (PEEK.name, "load_only"),
+    ],
+)
+def test_curve_modes(tmp_path, template, mode):
+    pytest.importorskip("numpy")
+    cfg = yaml.safe_load((TEMPLATES / template).read_bytes())
+    db, config, inputs = tmp_path / "db", tmp_path / "config.yaml", tmp_path / "inputs"
+    inputs.mkdir()
+    data = "strain,stress\n.0005,2\n.0006,2.4\n.0007,2.8\n.0008,3.2\n.0009,3.6\n"
+    if mode == "crosshead":
+        cfg["strain_method"] = "crosshead_displacement"
+    if mode == "load_only":
+        cfg.update(
+            columns={"load_n": {"source_column": "force", "unit": "kN"}},
+            stress_convention="load_only",
+        )
+        data = "force\n1\n2\n1\n"
+    config.write_text(yaml.safe_dump(cfg))
+    (inputs / "test.csv").write_text(data)
+    cli(
+        "ingest",
+        "curves",
+        "--config",
+        config,
+        "--input-dir",
+        inputs,
+        "--channels-dir",
+        tmp_path / "out",
+        "--db",
+        db,
+    )
+    with sqlite_session(db, readonly=True) as conn:
+        r = conn.execute("SELECT * FROM curve_records").fetchone()
+        if mode == "load_only":
+            assert r["linear_slope_mpa"] is None and r["peak_stress_mpa"] is None
+            assert r["load_drop_count"] == 1 and r["max_drop_ratio"] == 0.5
+            assert json.loads(r["feature_params_json"])["peak_load_n"] == 2000
+        else:
+            assert r["slope_is_apparent_crosshead"] == (mode == "crosshead")
+            assert r["linear_slope_mpa"] == pytest.approx(4000)
+            assert r["rule_status"] == "rule_framework_pending_data"
+
+
+@pytest.mark.curves
+def test_derived_stress_uses_only_configured_pre_peak_fit_window(tmp_path):
+    pytest.importorskip("numpy")
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    db, config = tmp_path / "db", tmp_path / "config.yaml"
+    cfg = yaml.safe_load(PEEK.read_bytes())
+    cfg.update(
+        columns={
+            "load_n": {"source_column": "kN", "unit": "kN"},
+            "strain": {"source_column": "extension", "unit": "percent"},
+        },
+        cross_section_area_mm2=10,
+    )
+    cfg["extraction"]["min_fit_points"] = 3
+    config.write_text(yaml.safe_dump(cfg))
+    # Three in-window points before the maximum, and one after it that must not enter OLS.
+    (inputs / "test.csv").write_text(
+        "extension,kN\n0,0\n.05,.01\n.10,.03\n.15,.02\n.3,.04\n.20,.01\n\n"
+    )
+    cli(
+        "ingest",
+        "curves",
+        "--config",
+        config,
+        "--input-dir",
+        inputs,
+        "--channels-dir",
+        tmp_path / "out",
+        "--db",
+        db,
+    )
+    with sqlite_session(db, readonly=True) as conn:
+        r = conn.execute("SELECT * FROM curve_records").fetchone()
+        assert r["linear_slope_mpa"] == pytest.approx(1000)
+        assert r["linear_r2"] == pytest.approx(0.25)
+        assert r["slope_point_count"] == 3 and r["point_count"] == 6
+        assert r["peak_stress_mpa"] == 4 and r["strain_at_peak"] == pytest.approx(0.003)
+        assert {row[0] for row in conn.execute("SELECT flag_code FROM validity_reviews")} == {
+            "curve_low_linear_r2",
+            "curve_pre_peak_load_drop",
+        }
+
+
+@pytest.mark.curves
+def test_xlsx_tables(tmp_path):
+    pytest.importorskip("numpy")
+    xl = pytest.importorskip("openpyxl")
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    db = tmp_path / "db"
+    for template, rows in [
+        (SCALAR, [["temperature", "strength"], [350, 95]]),
+        (PEEK, [["strain", "stress"], [0.001, 4], [0.002, 8]]),
+    ]:
+        cfg = yaml.safe_load(template.read_bytes())
+        cfg.update(file_format="xlsx", sheet_name="values", header_row=1)
+        book = xl.Workbook()
+        sheet = book.create_sheet("values")
+        for row in [["intro"], *rows]:
+            sheet.append(row)
+        source = (tmp_path if template == SCALAR else inputs) / "source.xlsx"
+        book.save(source)
+        if template == SCALAR:
+            args = ["scalar", "--file", source]
+        else:
+            cfg["file_glob"] = "*.xlsx"
+            args = ["curves", "--input-dir", inputs, "--channels-dir", tmp_path / "out"]
+        config = tmp_path / "config.yaml"
+        config.write_text(yaml.safe_dump(cfg))
+        cli("ingest", *args, "--config", config, "--db", db)
+    with sqlite_session(db, readonly=True) as c:
+        assert json.loads(
+            c.execute("SELECT raw_row_json FROM scalar_benchmarks").fetchone()[0]
+        ) == {"temperature": 350, "strength": 95}
+        assert c.execute("SELECT peak_stress_mpa FROM curve_records").fetchone()[0] == 8
+        assert (
+            c.execute("SELECT flag_code FROM validity_reviews").fetchone()[0]
+            == "curve_insufficient_fit_points"
+        )
+
+
+@pytest.mark.curves
+def test_post_fracture_negative_undershoot_and_zero_strain_variance(tmp_path):
+    pytest.importorskip("numpy")
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    db = tmp_path / "db"
+    # Post-fracture load cell undershoot (-2 MPa after 100 MPa peak) must clamp max_drop_ratio <= 1.0,
+    # and identical strain values inside the fit window must flag insufficient fit points.
+    (inputs / "ringing.csv").write_text(
+        "strain,stress\n"
+        "0.001,10\n0.001,20\n0.001,30\n0.001,40\n0.001,50\n"
+        "0.02,100\n0.025,-2\n"
+    )
+    cli(
+        "ingest",
+        "curves",
+        "--config",
+        PEEK,
+        "--input-dir",
+        inputs,
+        "--channels-dir",
+        tmp_path / "out",
+        "--db",
+        db,
+    )
+    with sqlite_session(db, readonly=True) as conn:
+        r = conn.execute("SELECT * FROM curve_records").fetchone()
+        assert r["linear_slope_mpa"] is None
+        assert r["max_drop_ratio"] == pytest.approx(1.0)
+        assert json.loads(r["feature_params_json"])["slope_skip_reason"] == "zero_strain_variance"
+        assert {x[0] for x in conn.execute("SELECT flag_code FROM validity_reviews")} == {
+            "curve_insufficient_fit_points"
+        }
