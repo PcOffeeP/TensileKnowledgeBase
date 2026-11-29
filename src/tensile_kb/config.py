@@ -47,12 +47,11 @@ def find_project_root(start: Path | None = None) -> Path:
 
 
 def resolve_db_path(project_root: Path | None = None) -> Path:
-    """解析 SQLite 主库路径（支持环境变量 TKB_DB_PATH 覆盖，保留符号链接供写路径守卫校验）."""
+    """解析 SQLite 主库路径（支持环境变量 TKB_DB_PATH 覆盖，保留原始路径组件供写路径守卫按文件系统语义校验）."""
     root = (project_root or find_project_root()).expanduser().resolve()
     raw = os.environ.get("TKB_DB_PATH", "var/tensile_kb.db")
     p = Path(raw).expanduser()
-    raw_abs = p if p.is_absolute() else (root / p)
-    return Path(os.path.normpath(os.path.abspath(raw_abs)))
+    return p if p.is_absolute() else (root / p)
 
 
 def _allowed_temp_roots() -> tuple[Path, ...]:
@@ -67,12 +66,23 @@ def _allowed_temp_roots() -> tuple[Path, ...]:
 ArtifactKind = Literal["db", "normalized_channels", "index", "report", "results"]
 
 
+def _traverses_root(raw_abs: Path, root: Path) -> bool:
+    """Check whether any filesystem prefix along raw_abs resolves inside project root."""
+    cur = Path(raw_abs.anchor)
+    for part in raw_abs.parts[1:]:
+        cur = cur / part
+        if cur.resolve().is_relative_to(root):
+            return True
+    return False
+
+
 def assert_writable_artifact_path(
     target: Path, *, kind: ArtifactKind = "db", project_root: Path | None = None
 ) -> Path:
     root = (project_root or find_project_root()).expanduser().resolve()
-    absolute = Path(os.path.normpath(os.path.abspath(target.expanduser())))
-    resolved = absolute.resolve()
+    raw = target.expanduser()
+    raw_abs = raw if raw.is_absolute() else (Path.cwd() / raw)
+    resolved = raw_abs.resolve()
     protected = [
         root.parent / "TensileAgent-Finetune", root.parent / "BlenderTensileVideo",
         *load_external_sources(root).values(), *load_extra_oa_paper_dirs(root),
@@ -84,7 +94,7 @@ def assert_writable_artifact_path(
             raise PermissionError(f"Read-only source: {source}")
     if kind not in {"db", "normalized_channels", "index", "report", "results"}:
         raise ValueError(f"Unknown artifact kind: {kind}")
-    if absolute.is_relative_to(root) or resolved.is_relative_to(root):
+    if _traverses_root(raw_abs, root) or resolved.is_relative_to(root):
         allowed = root / ("docs/results" if kind == "results" else "var")
         if allowed not in resolved.parents:
             raise PermissionError(f"{kind} artifacts must reside under {allowed}")

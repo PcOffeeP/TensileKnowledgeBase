@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import sqlite3
 from collections.abc import Iterator
@@ -14,28 +16,7 @@ from pathlib import Path
 from tensile_kb.config import assert_writable_db_path
 
 SCHEMA_VERSION = "0001_initial_core"
-_STAGE0_TABLES = frozenset(
-    {
-        "curve_records",
-        "datasets",
-        "eval_runs",
-        "experiment_records",
-        "ingest_batches",
-        "kg_assertions",
-        "kg_entities",
-        "knowledge_sources",
-        "retrieval_chunks",
-        "scalar_benchmarks",
-        "schema_migrations",
-        "validity_reviews",
-        "visual_samples",
-    }
-)
-_LEADING_SQL_TRIVIA_RE = re.compile(r"^(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)+", re.DOTALL)
-_FORBIDDEN_MIGRATION_STMT_RE = re.compile(
-    r"^(?:BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|VACUUM)\b",
-    re.IGNORECASE,
-)
+_STAGE0_SCHEMA_FINGERPRINT = "181bee4637ddbca39583444af1ba41851b70d5857178642ed668fb42e653c6e9"
 
 
 def _quote_identifier(name: str) -> str:
@@ -48,13 +29,13 @@ def connect_sqlite(db_path: Path, *, readonly: bool = False) -> sqlite3.Connecti
         resolved = db_path.expanduser().resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"SQLite 数据库文件不存在: {resolved}")
-        # Immutable avoids creating sidecars on a checkpointed WAL database.
-        wal = Path(f"{resolved}-wal")
-        query = "mode=ro&immutable=1"
-        if wal.exists() and wal.stat().st_size:
-            if not Path(f"{resolved}-shm").is_file():
-                raise RuntimeError("Cannot inspect uncheckpointed WAL without shared memory")
+        if os.access(resolved.parent, os.W_OK):
             query = "mode=ro"
+        else:
+            wal = Path(f"{resolved}-wal")
+            if wal.exists() and wal.stat().st_size and not Path(f"{resolved}-shm").is_file():
+                raise RuntimeError("Cannot inspect uncheckpointed WAL without shared memory")
+            query = "mode=ro&immutable=1"
         uri = f"{resolved.as_uri()}?{query}"
         conn = sqlite3.connect(uri, uri=True)
         conn.row_factory = sqlite3.Row
@@ -114,30 +95,65 @@ def verify_history(conn: sqlite3.Connection, scripts: dict[str, bytes]) -> int:
     return len(applied)
 
 
+def _schema_fingerprint(conn: sqlite3.Connection) -> str:
+    rows = conn.execute(
+        "SELECT type, name, tbl_name, coalesce(sql, '') "
+        "FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name"
+    ).fetchall()
+    payload = json.dumps([list(row) for row in rows], ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _migration_authorizer(
+    action: int,
+    _arg1: str | None,
+    _arg2: str | None,
+    _db_name: str | None,
+    _trigger: str | None,
+) -> int:
+    if action in {
+        sqlite3.SQLITE_TRANSACTION,
+        sqlite3.SQLITE_SAVEPOINT,
+        sqlite3.SQLITE_ATTACH,
+        sqlite3.SQLITE_DETACH,
+    }:
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
 def _execute_migration_statement(conn: sqlite3.Connection, version: str, stmt: str) -> None:
-    stripped = _LEADING_SQL_TRIVIA_RE.sub("", stmt).strip()
-    if not stripped:
+    if not stmt.strip():
         return
-    if _FORBIDDEN_MIGRATION_STMT_RE.match(stripped):
-        raise RuntimeError(f"Migration {version} cannot contain transaction control statements")
     if not conn.in_transaction:
         raise RuntimeError(f"Migration {version} lost active transaction before statement")
-    conn.execute(stmt)
+    try:
+        conn.execute(stmt)
+    except sqlite3.DatabaseError as exc:
+        if "not authorized" in str(exc).lower():
+            raise RuntimeError(
+                f"Migration {version} cannot contain transaction control or attach statements"
+            ) from exc
+        raise
     if not conn.in_transaction:
         raise RuntimeError(f"Migration {version} terminated outer transaction")
 
 
 def _apply(conn: sqlite3.Connection, version: str, script: bytes) -> None:
     # executescript would implicitly commit our transaction. Use SQLite's
-    # statement parser so trigger bodies and quoted semicolons remain intact.
+    # statement parser + authorizer so transaction/savepoint/attach control is
+    # blocked at the engine level before execution.
     pending = ""
-    for part in re.findall(r"[^;]*;|[^;]+$", script.decode("utf-8")):
-        pending += part
-        if sqlite3.complete_statement(pending):
+    conn.set_authorizer(_migration_authorizer)
+    try:
+        for part in re.findall(r"[^;]*;|[^;]+$", script.decode("utf-8")):
+            pending += part
+            if sqlite3.complete_statement(pending):
+                _execute_migration_statement(conn, version, pending)
+                pending = ""
+        if pending.strip():
             _execute_migration_statement(conn, version, pending)
-            pending = ""
-    if pending.strip():
-        _execute_migration_statement(conn, version, pending)
+    finally:
+        conn.set_authorizer(None)
     if not conn.in_transaction:
         raise RuntimeError(f"Migration {version} terminated outer transaction")
     conn.execute(
@@ -168,17 +184,10 @@ def init_database(db_path: Path, *, migrations_dir: Path | None = None) -> list[
             legacy_versions = {
                 row[0] for row in conn.execute("SELECT version_id FROM schema_migrations")
             }
-            has_extra_objects = (
-                conn.execute(
-                    "SELECT 1 FROM sqlite_schema WHERE type IN ('view', 'trigger') LIMIT 1"
-                ).fetchone()
-                is not None
-            )
             is_known_stage0 = (
                 columns == {"version_id", "applied_at"}
                 and legacy_versions <= {SCHEMA_VERSION}
-                and set(tables) <= _STAGE0_TABLES
-                and not has_extra_objects
+                and _schema_fingerprint(conn) == _STAGE0_SCHEMA_FINGERPRINT
             )
             if not is_known_stage0 or has_data():
                 raise RuntimeError(

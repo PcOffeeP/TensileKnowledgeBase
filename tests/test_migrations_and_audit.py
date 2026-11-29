@@ -1,6 +1,7 @@
 import hashlib
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -26,35 +27,50 @@ def test_baseline_checksum(tmp_path):
         init_database(db)
 
 
+STAGE0_FIXTURE = Path(__file__).parent / "fixtures" / "stage0_schema.sql"
+
+
 @pytest.mark.parametrize("populated", [False, True])
 def test_legacy(tmp_path, populated):
     db = tmp_path / "old.db"
     with sqlite_session(db) as c:
-        c.executescript(
-            """
-            CREATE TABLE schema_migrations(version_id TEXT PRIMARY KEY, applied_at TEXT);
-            CREATE TABLE datasets(dataset_id TEXT PRIMARY KEY);
-            CREATE TABLE ingest_batches(
-                batch_id TEXT PRIMARY KEY,
-                dataset_id TEXT NOT NULL REFERENCES datasets(dataset_id) ON DELETE RESTRICT
-            );
-            INSERT INTO schema_migrations VALUES ('0001_initial_core', '2026-11-28T00:00:00Z');
-            """
+        c.executescript(STAGE0_FIXTURE.read_text(encoding="utf-8"))
+        c.execute(
+            "INSERT INTO schema_migrations VALUES ('0001_initial_core', '2026-11-28T00:00:00Z')"
         )
         if populated:
-            c.execute("INSERT INTO datasets VALUES ('d1')")
-            c.execute("INSERT INTO ingest_batches VALUES ('b1', 'd1')")
+            c.execute(
+                "INSERT INTO datasets(dataset_id, name, data_modality, origin) "
+                "VALUES ('d1', 'Real', 'video_only', 'real_experiment')"
+            )
     if populated:
         with pytest.raises(RuntimeError, match="manual"):
             init_database(db)
         with sqlite_session(db, readonly=True) as c:
-            assert c.execute("SELECT batch_id FROM ingest_batches").fetchone()[0] == "b1"
+            assert c.execute("SELECT dataset_id FROM datasets").fetchone()[0] == "d1"
     else:
         tables = init_database(db)
-        assert "experiment_records" in tables
+        assert len(tables) == 13
         with sqlite_session(db, readonly=True) as c:
             cols = {r[1] for r in c.execute("PRAGMA table_info(schema_migrations)")}
             assert "ddl_sha256" in cols
+
+
+def test_legacy_stage0_with_custom_index_refused(tmp_path):
+    db = tmp_path / "stage0_custom_idx.db"
+    with sqlite_session(db) as c:
+        c.executescript(STAGE0_FIXTURE.read_text(encoding="utf-8"))
+        c.execute(
+            "INSERT INTO schema_migrations VALUES ('0001_initial_core', '2026-11-28T00:00:00Z')"
+        )
+        c.execute("CREATE UNIQUE INDEX idx_custom_dataset_name ON datasets(name)")
+    with pytest.raises(RuntimeError, match="Unrecognized"):
+        init_database(db)
+    with sqlite_session(db, readonly=True) as c:
+        idx = c.execute(
+            "SELECT name FROM sqlite_schema WHERE type='index' AND name='idx_custom_dataset_name'"
+        ).fetchone()
+        assert idx is not None
 
 
 @pytest.mark.parametrize(
@@ -89,17 +105,57 @@ def test_legacy_unrecognized_db_refused_without_data_loss(tmp_path, setup_sql):
         assert "schema_migrations" in objs
 
 
-def test_migration_rejects_transaction_control_statements(tmp_path):
+@pytest.mark.parametrize(
+    "bad_sql",
+    [
+        "CREATE TABLE extra(x INT); ROLLBACK;",
+        "CREATE TABLE extra(x INT); \ufeffCOMMIT;",
+        "CREATE TABLE extra(x INT); SAVEPOINT sp1;",
+    ],
+)
+def test_migration_rejects_transaction_control_statements(tmp_path, bad_sql):
     db = tmp_path / "tx_guard.db"
     init_database(db)
     (tmp_path / f"{SCHEMA_VERSION}.sql").write_text(load_schema_sql())
-    (tmp_path / "0002_rollback.sql").write_text("CREATE TABLE extra(x INT); ROLLBACK;")
+    (tmp_path / "0002_bad_tx.sql").write_text(bad_sql, encoding="utf-8")
     with pytest.raises(RuntimeError, match="transaction control"):
         init_database(db, migrations_dir=tmp_path)
     with sqlite_session(db, readonly=True) as c:
         assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='extra'").fetchone()
         versions = [r[0] for r in c.execute("SELECT version_id FROM schema_migrations")]
         assert versions == [SCHEMA_VERSION]
+
+
+def test_migration_allows_trigger_with_begin_end(tmp_path):
+    db = tmp_path / "trigger_ok.db"
+    init_database(db)
+    (tmp_path / f"{SCHEMA_VERSION}.sql").write_text(load_schema_sql())
+    (tmp_path / "0002_trigger.sql").write_text(
+        "CREATE TABLE log_t(x INT);"
+        "CREATE TRIGGER tr_log AFTER INSERT ON log_t BEGIN SELECT 1; END;",
+        encoding="utf-8",
+    )
+    assert "log_t" in init_database(db, migrations_dir=tmp_path)
+
+
+def test_readonly_snapshot_isolation_on_writable_live_db(tmp_path):
+    db = tmp_path / "live.db"
+    init_database(db)
+    with sqlite_session(db) as w:
+        w.execute(
+            "INSERT INTO kg_entities(entity_id,category,canonical_name) VALUES ('e1','curve_feature','f1')"
+        )
+    with sqlite_session(db, readonly=True) as r:
+        r.execute("BEGIN")
+        assert r.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0] == 1
+        with sqlite_session(db) as w2:
+            w2.execute(
+                "INSERT INTO kg_entities(entity_id,category,canonical_name) VALUES ('e2','curve_feature','f2')"
+            )
+            w2.commit()
+            w2.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        # Active read transaction must still see its consistent snapshot (1 row, not torn state).
+        assert r.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0] == 1
 
 
 def test_backup_and_rollback(tmp_path):
@@ -358,3 +414,71 @@ def test_cli_init_db_rejects_var_symlink_escape_to_temp(tmp_path, monkeypatch):
     assert res.exit_code != 0
     assert isinstance(res.exception, PermissionError)
     assert not escape_target.exists()
+
+
+def test_cli_init_db_preserves_posix_symlink_dotdot_semantics(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    (root / "var" / "sets" / "trial").mkdir(parents=True)
+    (root / "pyproject.toml").write_text('[project]\nname="tensile-kb"\n', encoding="utf-8")
+    (root / "var" / "current").symlink_to(root / "var" / "sets" / "trial")
+
+    outer_db = root / "var" / "kb.db"
+    sets_db = root / "var" / "sets" / "kb.db"
+    monkeypatch.chdir(root)
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["init-db", "--db", "var/current/../kb.db"])
+    assert res.exit_code == 0, res.output
+    # POSIX target of var/current/../kb.db is var/sets/kb.db, NOT var/kb.db.
+    assert sets_db.is_file()
+    assert not outer_db.exists()
+    audit_res = runner.invoke(app, ["audit", "--strict", "--db", "var/current/../kb.db"])
+    assert audit_res.exit_code == 0, audit_res.output
+
+
+def test_audit_markdown_cross_entry_ok_and_json_escaped_path_caught(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname="tensile-kb"\n', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / "var/kb.db"
+    init_database(db)
+    results = tmp_path / "docs/results"
+    results.mkdir(parents=True)
+
+    # Compliant Markdown containing both a standard_summary (false) and an oa_paper (true).
+    (results / "sources.md").write_text(
+        "# Sources\n\n"
+        "```yaml\n"
+        "source_id: std_1\n"
+        "source_kind: standard_summary\n"
+        "fulltext_allowed: false\n"
+        "```\n\n"
+        "```yaml\n"
+        "source_id: oa_1\n"
+        "source_kind: oa_paper\n"
+        "fulltext_allowed: true\n"
+        "license_note: CC-BY-4.0\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    ok = runner.invoke(app, ["audit", "--strict", "--db", str(db)])
+    assert ok.exit_code == 0, ok.output
+
+    # Non-compliant single Markdown block must still fail.
+    (results / "bad.md").write_text(
+        "```yaml\nsource_kind: standard_summary\nfulltext_allowed: true\n```\n",
+        encoding="utf-8",
+    )
+    bad_md = runner.invoke(app, ["audit", "--json", "--db", str(db)])
+    assert bad_md.exit_code == 1
+    assert "bad.md" in bad_md.output
+    (results / "bad.md").unlink()
+
+    # JSON with escaped forward slashes (\/Users\/) must be caught via decoded value scan.
+    (results / "escaped.json").write_text(
+        '{"source": "\\/Users\\/alice\\/paper.pdf"}',
+        encoding="utf-8",
+    )
+    bad_json = runner.invoke(app, ["audit", "--json", "--db", str(db)])
+    assert bad_json.exit_code == 1
+    assert "escaped.json" in bad_json.output

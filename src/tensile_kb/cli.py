@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import importlib.util
 import json
-import os
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
@@ -36,11 +35,7 @@ def cmd_init_db(
     ] = None,
 ) -> None:
     """幂等初始化 SQLite 唯一事实主库与全部表结构."""
-    target = (
-        Path(os.path.normpath(os.path.abspath(db_path.expanduser())))
-        if db_path
-        else resolve_db_path()
-    )
+    target = db_path.expanduser() if db_path else resolve_db_path()
     tables = init_database(target)
     typer.echo(f"[OK] SQLite 主库已就绪: {target.resolve()}")
     typer.echo(

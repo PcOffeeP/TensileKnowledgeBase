@@ -55,6 +55,21 @@ _QUERIES = {
 }
 
 
+_PRIVATE_PATH_RE = re.compile(r"/Users/|/home/|[A-Za-z]:[/\\]+Users[/\\]+", re.IGNORECASE)
+_FULLTEXT_TRUE_RE = re.compile(r"""["']?fulltext_allowed["']?\s*:\s*(true|1)\b""", re.IGNORECASE)
+_FENCED_BLOCK_RE = re.compile(r"```([^\n`]*)\n(.*?)```", re.DOTALL)
+
+
+def _has_private_path(value) -> bool:
+    if isinstance(value, str):
+        return _PRIVATE_PATH_RE.search(value) is not None
+    if isinstance(value, dict):
+        return any(_has_private_path(k) or _has_private_path(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_has_private_path(item) for item in value)
+    return False
+
+
 def _standard_fulltext(value) -> bool:
     if isinstance(value, dict):
         if "standard_summary" in value.values() and str(value.get("fulltext_allowed")).lower() in {
@@ -64,6 +79,44 @@ def _standard_fulltext(value) -> bool:
             return True
         return any(_standard_fulltext(v) for v in value.values())
     return isinstance(value, list) and any(_standard_fulltext(v) for v in value)
+
+
+def _text_block_standard_fulltext(block: str) -> bool:
+    # Split Markdown table rows individually so adjacent rows never cross-match.
+    lines = [ln for ln in block.splitlines() if ln.strip()]
+    if lines and all(ln.lstrip().startswith("|") for ln in lines):
+        return any(
+            "standard_summary" in ln and _FULLTEXT_TRUE_RE.search(ln) is not None for ln in lines
+        )
+    return "standard_summary" in block and _FULLTEXT_TRUE_RE.search(block) is not None
+
+
+def _markdown_has_standard_fulltext(content: str) -> bool:
+    outside_parts: list[str] = []
+    pos = 0
+    for match in _FENCED_BLOCK_RE.finditer(content):
+        outside_parts.append(content[pos : match.start()])
+        pos = match.end()
+        lang = match.group(1).strip().lower()
+        body = match.group(2)
+        if lang in {"json", "yaml", "yml"}:
+            try:
+                parsed = json.loads(body) if lang == "json" else yaml.safe_load(body)
+            except (ValueError, yaml.YAMLError, RecursionError):
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                if _standard_fulltext(parsed):
+                    return True
+                continue
+        for sub in re.split(r"\n\s*\n", body):
+            if _text_block_standard_fulltext(sub):
+                return True
+    outside_parts.append(content[pos:])
+    for chunk in outside_parts:
+        for sub in re.split(r"\n\s*\n|^#{1,6}\s+.*$|^---+\s*$", chunk, flags=re.MULTILINE):
+            if sub.strip() and _text_block_standard_fulltext(sub):
+                return True
+    return False
 
 
 def _scan_results(directory: Path, unreadable: list[str]) -> AuditCheck:
@@ -80,7 +133,7 @@ def _scan_results(directory: Path, unreadable: list[str]) -> AuditCheck:
         ext = path.suffix.lower()
         if ext not in {".md", ".json", ".yaml", ".yml", ".csv", ".txt"}:
             continue
-        private = re.search(r"/Users/|/home/|[A-Za-z]:[/\\]+Users[/\\]+", content, re.IGNORECASE)
+        private = _PRIVATE_PATH_RE.search(content) is not None
         if ext in {".json", ".yaml", ".yml", ".csv"}:
             try:
                 if ext == ".json":
@@ -89,13 +142,12 @@ def _scan_results(directory: Path, unreadable: list[str]) -> AuditCheck:
                     data = list(csv.DictReader(io.StringIO(content)))
                 else:
                     data = yaml.safe_load(content)
+                private = private or _has_private_path(data)
                 forbidden = _standard_fulltext(data)
             except (ValueError, yaml.YAMLError, csv.Error, RecursionError):
                 forbidden = True  # malformed structured report cannot establish compliance
         else:
-            forbidden = "standard_summary" in content and re.search(
-                r"""["']?fulltext_allowed["']?\s*:\s*(true|1)\b""", content, re.IGNORECASE
-            )
+            forbidden = _markdown_has_standard_fulltext(content)
         if private or forbidden:
             violations.append(rel)
     return AuditCheck("results_dir_compliance", not violations, ", ".join(violations))
