@@ -5,7 +5,9 @@ from __future__ import annotations
 import csv
 import importlib.util
 import json
+import sqlite3
 from dataclasses import asdict
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
@@ -19,6 +21,9 @@ from tensile_kb.config import (
     resolve_db_path,
 )
 from tensile_kb.db.connection import SCHEMA_VERSION, init_database, list_table_counts
+from tensile_kb.domain.enums import HumanVerdict
+from tensile_kb.ingest.visual_csv import import_visual_csv
+from tensile_kb.review import list_review_records, record_human_verdict, show_review_record
 
 app = typer.Typer(
     name="tkb",
@@ -182,6 +187,108 @@ def cmd_audit(
             )
     if not report.passed:
         raise typer.Exit(1)
+
+
+ingest_app = typer.Typer(name="ingest", help="Import validated source snapshots.")
+review_app = typer.Typer(name="review", help="Inspect flags and record human decisions.")
+app.add_typer(ingest_app)
+app.add_typer(review_app)
+
+
+class VisualSource(StrEnum):
+    ALL = "all"
+    REAL = "real"
+    SYNTHETIC = "synthetic"
+
+
+DbOption = Annotated[Path | None, typer.Option("--db")]
+JsonOption = Annotated[bool, typer.Option("--json")]
+
+
+def _target(db):
+    return db.expanduser() if db else resolve_db_path()
+
+
+def _report(fn, as_json, *args, **kwargs):
+    try:
+        result = fn(*args, **kwargs)
+    except (ValueError, LookupError, OSError, sqlite3.Error) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=None if as_json else 2))
+
+
+@ingest_app.command("visual")
+def ingest_visual(
+    source: VisualSource = VisualSource.ALL,
+    db: DbOption = None,
+    real_csv: Path | None = None,
+    synthetic_csv: Path | None = None,
+    synthetic_manifest: Path | None = None,
+    as_json: JsonOption = False,
+):
+    paths = load_external_sources()
+    _report(
+        import_visual_csv,
+        as_json,
+        _target(db),
+        real_csv=(real_csv or paths["real_visual_csv"])
+        if source != VisualSource.SYNTHETIC
+        else None,
+        synthetic_csv=(synthetic_csv or paths["synthetic_visual_csv"])
+        if source != VisualSource.REAL
+        else None,
+        manifest_path=synthetic_manifest or paths["synthetic_manifest_json"],
+    )
+
+
+@review_app.command("list")
+def review_list(
+    status: str = "review_required",
+    pending_human: bool = False,
+    include_synthetic: bool = False,
+    material_class: str | None = None,
+    limit: int | None = None,
+    db: DbOption = None,
+    as_json: JsonOption = False,
+):
+    _report(
+        list_review_records,
+        as_json,
+        _target(db),
+        status=status,
+        pending_human=pending_human,
+        include_synthetic=include_synthetic,
+        material_class=material_class,
+        limit=limit,
+    )
+
+
+@review_app.command("show")
+def review_show(record_id: str, db: DbOption = None, as_json: JsonOption = False):
+    _report(show_review_record, as_json, _target(db), record_id)
+
+
+@review_app.command("decide")
+def review_decide(
+    record_id: str,
+    verdict: Annotated[HumanVerdict, typer.Option()],
+    reviewer: Annotated[str, typer.Option()],
+    rationale: Annotated[str, typer.Option()],
+    evidence: str | None = None,
+    db: DbOption = None,
+    as_json: JsonOption = False,
+):
+    _report(
+        record_human_verdict,
+        as_json,
+        _target(db),
+        record_id=record_id,
+        verdict=verdict,
+        reviewer=reviewer,
+        rationale=rationale,
+        evidence={"text": evidence} if evidence is not None else None,
+    )
 
 
 def main() -> None:
