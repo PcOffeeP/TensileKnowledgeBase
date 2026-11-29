@@ -374,6 +374,7 @@ def test_chunk_document_and_numeric_leading_prose():
                 "10 specimens were tested at room temperature.",
                 "2.5 mm/min crosshead speed was used",
                 "1. Specimens were tested at 23 °C.",
+                "3 组试样在 90 MPa 下断裂",
             ],
         ),
         ParsedPage(2, ["2.1 Results", table]),
@@ -387,6 +388,7 @@ def test_chunk_document_and_numeric_leading_prose():
         "10 specimens were tested at room temperature.",
         "2.5 mm/min crosshead speed was used",
         "1. Specimens were tested at 23 °C.",
+        "3 组试样在 90 MPa 下断裂",
     ):
         assert sentence in joined_prose
     last = chunks[-1]
@@ -398,7 +400,7 @@ def test_chunk_document_and_numeric_leading_prose():
 
 
 @pytest.mark.rag
-def test_pymupdf_mixed_font_wrapped_cell_and_stacked_tables(tmp_path):
+def test_pymupdf_mixed_font_wrapped_sparse_and_stacked_tables(tmp_path):
     fitz = pytest.importorskip("fitz")
     from tensile_kb.knowledge.chunking import chunk_document, extract_pdf_pages_pymupdf
 
@@ -407,9 +409,10 @@ def test_pymupdf_mixed_font_wrapped_cell_and_stacked_tables(tmp_path):
         page = doc.new_page()
         page.insert_text((50, 50), "2.1 Mechanical Comparison")
         page.insert_text((50, 75), "3 specimens failed at 90 MPa.")
-        # Table 1: mixed font size (11pt + 24pt on same baseline) + wrapped specimen cell
-        page.insert_text((50, 105), "Table 1 Tensile results")
-        for y in (115, 145, 225):
+        # Table 1: tight caption right above top rule, mixed font size (11pt + 24pt),
+        # wrapped specimen cell ("PEEK" / "reinforced"), AND an independent sparse row ("PEEK-B | |").
+        page.insert_text((50, 113), "Table 1 Tensile results", fontsize=11)
+        for y in (115, 145, 255):
             page.draw_line((48, y), (440, y))
         for x, h in zip((50, 175, 320), ("Specimen", "Modulus (GPa)", "UTS (MPa)")):
             page.insert_text((x, 136), h, fontsize=11)
@@ -417,30 +420,89 @@ def test_pymupdf_mixed_font_wrapped_cell_and_stacked_tables(tmp_path):
         page.insert_text((50, 170), "PEEK-A", fontsize=11)
         page.insert_text((175, 170), "3.6", fontsize=24)
         page.insert_text((320, 170), "90", fontsize=11)
-        # Row 2: wrapped two-line specimen name ("PEEK" / "reinforced")
-        page.insert_text((50, 198), "PEEK", fontsize=11)
-        page.insert_text((175, 198), "4.1", fontsize=11)
-        page.insert_text((320, 198), "115", fontsize=11)
-        page.insert_text((50, 214), "reinforced", fontsize=11)
-        page.insert_text((50, 244), "* Note: room temperature")
+        # Row 2: independent sparse row with blank measurements at normal 28pt row spacing (y=198)
+        page.insert_text((50, 198), "PEEK-B", fontsize=11)
+        # Row 3: wrapped two-line specimen name at y=226 + tight 14pt wrap at y=240
+        page.insert_text((50, 226), "PEEK", fontsize=11)
+        page.insert_text((175, 226), "4.1", fontsize=11)
+        page.insert_text((320, 226), "115", fontsize=11)
+        page.insert_text((50, 240), "reinforced", fontsize=11)
+        # Footnote + nearby prose tightly below bottom rule (same vertical neighborhood as last row)
+        page.insert_text((50, 267), "* Note: room temperature", fontsize=10)
+        page.insert_text((50, 282), "All specimens met gauge alignment criteria.", fontsize=10)
 
-        # Table 2: identical horizontal bounds stacked below Table 1 (6 rules total -> must yield 2 tables, not 4!)
-        page.insert_text((50, 290), "Table 2 Strain summary")
-        for y in (300, 330, 385):
+        # Table 2: identical horizontal bounds stacked below Table 1 -> must yield 2 tables, not 4.
+        page.insert_text((50, 320), "Table 2 Strain summary", fontsize=11)
+        for y in (330, 360, 415):
             page.draw_line((48, y), (440, y))
         for x, h in zip((50, 175, 320), ("Specimen", "Elongation (%)", "Method")):
-            page.insert_text((x, 321), h, fontsize=11)
+            page.insert_text((x, 351), h, fontsize=11)
         for x, val in zip((50, 175, 320), ("PEEK-A", "18.5", "2D-DIC")):
-            page.insert_text((x, 355), val, fontsize=11)
+            page.insert_text((x, 385), val, fontsize=11)
         doc.save(pdf)
 
     chunks = chunk_document("complex", extract_pdf_pages_pymupdf(pdf), "高分子")
     tables = [c for c in chunks if c.origin_type == "parsed_table"]
     prose = [c for c in chunks if c.origin_type == "parsed_text"]
+    joined_prose = " ".join(c.content for c in prose)
     assert len(tables) == 2
-    assert any("3 specimens failed at 90 MPa." in c.content for c in prose)
+    assert "3 specimens failed at 90 MPa." in joined_prose
+    assert "All specimens met gauge alignment criteria." in joined_prose
+    assert "Table 1 Tensile results" in tables[0].content
     assert "| PEEK-A | 3.6 | 90 |" in tables[0].content
+    assert "| PEEK-B |  |  |" in tables[0].content
     assert "| PEEK reinforced | 4.1 | 115 |" in tables[0].content
     assert "* Note: room temperature" in tables[0].content
     assert "Table 2 Strain summary" in tables[1].content
     assert "| PEEK-A | 18.5 | 2D-DIC |" in tables[1].content
+
+
+@pytest.mark.rag
+def test_pymupdf_two_column_reading_order_and_partitioned_tables(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    from tensile_kb.knowledge.chunking import chunk_document, extract_pdf_pages_pymupdf
+
+    pdf = tmp_path / "two_col.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()  # 595 x 842
+        # Left column: 1. Introduction (top), 2. Results (bottom)
+        page.insert_text((40, 80), "1. Introduction", fontsize=12)
+        page.insert_text((40, 105), "Background tensile behavior of PEEK.", fontsize=10)
+        page.insert_text((40, 300), "2. Results", fontsize=12)
+        page.insert_text((40, 325), "Left column starts tensile results.", fontsize=10)
+        # Right column top: continues 2. Results (must NOT be assigned to 1. Introduction!)
+        page.insert_text((320, 80), "Right column continues tensile results.", fontsize=10)
+
+        # Page 2: Table 1 has single-cell un-splittable header/body (0 cuts -> skipped),
+        # stacked above valid Table 2 with intervening caption -> Table 2 must NOT bridge Table 1 rules.
+        p2 = doc.new_page()
+        p2.insert_text((50, 70), "Table 1 Degenerate block", fontsize=11)
+        for y in (80, 105, 145):
+            p2.draw_line((48, y), (440, y))
+        p2.insert_text((50, 98), "OnlyOneHeader", fontsize=11)
+        p2.insert_text((50, 130), "OnlyOneCell", fontsize=11)
+        p2.insert_text((50, 180), "Table 2 Valid table", fontsize=11)
+        for y in (190, 220, 270):
+            p2.draw_line((48, y), (440, y))
+        for x, h in zip((50, 200), ("Sample", "UTS (MPa)")):
+            p2.insert_text((x, 212), h, fontsize=11)
+        for x, v in zip((50, 200), ("CF-1", "180")):
+            p2.insert_text((x, 248), v, fontsize=11)
+        doc.save(pdf)
+
+    chunks = chunk_document("two_col", extract_pdf_pages_pymupdf(pdf), "高分子")
+    by_text = {c.content: c.section_path for c in chunks}
+    assert any(
+        "Background tensile behavior of PEEK." in text and sec == "1. Introduction"
+        for text, sec in by_text.items()
+    )
+    assert any(
+        "Left column starts tensile results." in text
+        and "Right column continues tensile results." in text
+        and sec == "2. Results"
+        for text, sec in by_text.items()
+    )
+    p2_tables = [c for c in chunks if c.page_no == 2 and c.origin_type == "parsed_table"]
+    assert len(p2_tables) == 1
+    assert "Table 2 Valid table" in p2_tables[0].content
+    assert "| CF-1 | 180 |" in p2_tables[0].content
