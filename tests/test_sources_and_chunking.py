@@ -554,3 +554,58 @@ def test_pymupdf_two_line_unit_header_three_line_wrap_and_two_row_sparse(tmp_pat
     t2 = next(c for c in chunks if c.page_no == 2 and c.origin_type == "parsed_table")
     assert "| PEEK-A | 90 |" in t2.content
     assert "| PEEK-B |  |" in t2.content
+
+
+@pytest.mark.rag
+def test_pymupdf_bare_english_headings_multiline_caption_and_four_rule_table(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    from tensile_kb.knowledge.chunking import ParsedPage, chunk_document, extract_pdf_pages_pymupdf
+
+    # 1) Bare-number canonical English headings ("1 Introduction", "2 Results") are recognized
+    # without misclassifying numeric-leading prose.
+    pages = [
+        ParsedPage(1, ["1 Introduction", "PEEK overview.", "2 Results", "3 specimens failed at 90 MPa."])
+    ]
+    c_eng = chunk_document("eng", pages, "高分子")
+    assert [(c.section_path, c.content) for c in c_eng] == [
+        ("1 Introduction", "PEEK overview."),
+        ("2 Results", "3 specimens failed at 90 MPa."),
+    ]
+
+    # 2) Multiline caption + multiline footnote stay attached to table chunk; 4-rule table defers
+    # to PyMuPDF fallback without truncating the second body row.
+    pdf = tmp_path / "multiline_and_four_rule.pdf"
+    with fitz.open() as doc:
+        p1 = doc.new_page()
+        p1.insert_text((50, 62), "Table 1 Tensile properties of PEEK", fontsize=10)
+        p1.insert_text((50, 75), "after conditioning at 80 C for 24 h", fontsize=10)
+        for y in (85, 112, 160):
+            p1.draw_line((48, y), (440, y))
+        for x, h in zip((50, 220), ("Specimen", "UTS (MPa)")):
+            p1.insert_text((x, 102), h, fontsize=10)
+        for x, v in zip((50, 220), ("PEEK-1", "95 (2.1)")):
+            p1.insert_text((x, 138), v, fontsize=10)
+        p1.insert_text((50, 174), "* Note: mean of five tests;", fontsize=10)
+        p1.insert_text((50, 187), "parentheses indicate standard deviations", fontsize=10)
+
+        # Page 2: 4 horizontal rules (extra mid-body separator) -> fallback preserves both rows.
+        p2 = doc.new_page()
+        p2.insert_text((50, 50), "Table 2 Four-rule layout", fontsize=10)
+        for y in (62, 92, 122, 152):
+            p2.draw_line((48, y), (440, y))
+        for x, h in zip((50, 220), ("Specimen", "UTS (MPa)")):
+            p2.insert_text((x, 82), h, fontsize=10)
+        for x, v in zip((50, 220), ("PEEK-A", "90")):
+            p2.insert_text((x, 112), v, fontsize=10)
+        for x, v in zip((50, 220), ("PEEK-B", "95")):
+            p2.insert_text((x, 142), v, fontsize=10)
+        doc.save(pdf)
+
+    chunks = chunk_document("m4", extract_pdf_pages_pymupdf(pdf), "高分子")
+    t1 = next(c for c in chunks if c.page_no == 1 and c.origin_type == "parsed_table")
+    assert "after conditioning at 80 C for 24 h" in t1.content
+    assert "parentheses indicate standard deviations" in t1.content
+    p1_prose = [c for c in chunks if c.page_no == 1 and c.origin_type == "parsed_text"]
+    assert not any("conditioning" in c.content or "parentheses" in c.content for c in p1_prose)
+    t2 = next(c for c in chunks if c.page_no == 2 and c.origin_type == "parsed_table")
+    assert "PEEK-A" in t2.content and "PEEK-B" in t2.content

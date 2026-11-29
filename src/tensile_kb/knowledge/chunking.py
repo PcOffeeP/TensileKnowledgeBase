@@ -37,7 +37,7 @@ class ParsedPage:
 
 
 _CANONICAL_HEADING = re.compile(
-    r"(?:abstract|introduction|background|experimental|materials and methods|methods|"
+    r"(?:\d+\s+)?(?:abstract|introduction|background|experimental|materials and methods|methods|"
     r"results(?: and discussion)?|discussion|conclusions?|acknowledg(?:e)?ments?|references|appendix|"
     r"摘要|引言|前言|实验方法|材料与方法|试验材料与方法|结果与讨论|结果|讨论|结论|致谢|参考文献)",
     re.IGNORECASE,
@@ -311,69 +311,73 @@ def _three_rule_tables(page, tokens, text_lines):
     for (left, right), ys in groups.items():
         levels = _dedupe_levels(ys)
         for region in _partition_rule_levels(levels, left, right, text_lines):
-            for idx in range(0, len(region) - 2, 3):
-                top, middle, bottom = region[idx], region[idx + 1], region[idx + 2]
-                inside = [
-                    t
-                    for t in tokens
-                    if left - 4 <= t[0] and t[2] <= right + 4 and top < (t[1] + t[3]) / 2 < bottom
+            if len(region) < 3:
+                continue
+            # Within one partitioned table region (delimited by captions/footnotes/headings),
+            # region[0] is top rule, region[1] separates header/body, and region[-1] is bottom rule
+            # (supporting both 3-rule booktabs tables and 4+ rule tables with mid-body separators).
+            top, middle, bottom = region[0], region[1], region[-1]
+            inside = [
+                t
+                for t in tokens
+                if left - 4 <= t[0] and t[2] <= right + 4 and top < (t[1] + t[3]) / 2 < bottom
+            ]
+            lines: list[list[tuple]] = []
+            for tok in sorted(inside, key=lambda t: (t[4], t[0])):
+                placed = False
+                for line in lines:
+                    ref_base = line[0][4]
+                    ref_y0 = min(x[1] for x in line)
+                    ref_y1 = max(x[3] for x in line)
+                    overlap = min(ref_y1, tok[3]) - max(ref_y0, tok[1])
+                    min_h = max(min(ref_y1 - ref_y0, tok[3] - tok[1]), 1e-6)
+                    if abs(tok[4] - ref_base) <= 3.0 or overlap >= 0.5 * min_h:
+                        line.append(tok)
+                        placed = True
+                        break
+                if not placed:
+                    lines.append([tok])
+            lines.sort(key=lambda ln: min(t[4] for t in ln))
+            header_lines = [ln for ln in lines if min(t[4] for t in ln) <= middle]
+            body_lines = [ln for ln in lines if min(t[4] for t in ln) > middle]
+            if not header_lines or not body_lines:
+                continue
+            cuts: list[float] = []
+            for candidate in (*header_lines, *body_lines):
+                ordered_toks = sorted(candidate, key=lambda t: t[0])
+                cand_cuts = [
+                    (a[2] + b[0]) / 2
+                    for a, b in itertools.pairwise(ordered_toks)
+                    if b[0] - a[2] > 8
                 ]
-                lines: list[list[tuple]] = []
-                for tok in sorted(inside, key=lambda t: (t[4], t[0])):
-                    placed = False
-                    for line in lines:
-                        ref_base = line[0][4]
-                        ref_y0 = min(x[1] for x in line)
-                        ref_y1 = max(x[3] for x in line)
-                        overlap = min(ref_y1, tok[3]) - max(ref_y0, tok[1])
-                        min_h = max(min(ref_y1 - ref_y0, tok[3] - tok[1]), 1e-6)
-                        if abs(tok[4] - ref_base) <= 3.0 or overlap >= 0.5 * min_h:
-                            line.append(tok)
-                            placed = True
-                            break
-                    if not placed:
-                        lines.append([tok])
-                lines.sort(key=lambda ln: min(t[4] for t in ln))
-                header_lines = [ln for ln in lines if min(t[4] for t in ln) <= middle]
-                body_lines = [ln for ln in lines if min(t[4] for t in ln) > middle]
-                if not header_lines or not body_lines:
-                    continue
-                cuts: list[float] = []
-                for candidate in (*header_lines, *body_lines):
-                    ordered_toks = sorted(candidate, key=lambda t: t[0])
-                    cand_cuts = [
-                        (a[2] + b[0]) / 2
-                        for a, b in itertools.pairwise(ordered_toks)
-                        if b[0] - a[2] > 8
-                    ]
-                    if len(cand_cuts) > len(cuts):
-                        cuts = cand_cuts
-                if not cuts:
-                    continue
+                if len(cand_cuts) > len(cuts):
+                    cuts = cand_cuts
+            if not cuts:
+                continue
 
-                def _split(line, col_cuts):
-                    cells = [[] for _ in range(len(col_cuts) + 1)]
-                    for t in sorted(line, key=lambda item: item[0]):
-                        cells[sum(t[0] > cut for cut in col_cuts)].append(t[5])
-                    return [" ".join(c) for c in cells]
+            def _split(line, col_cuts):
+                cells = [[] for _ in range(len(col_cuts) + 1)]
+                for t in sorted(line, key=lambda item: item[0]):
+                    cells[sum(t[0] > cut for cut in col_cuts)].append(t[5])
+                return [" ".join(c) for c in cells]
 
-                merged_header = [""] * (len(cuts) + 1)
-                for hline in header_lines:
-                    for col_i, cell in enumerate(_split(hline, cuts)):
-                        merged_header[col_i] = f"{merged_header[col_i]} {cell}".strip()
-                body_entries = [
-                    (
-                        min(t[4] for t in bline),
-                        min(t[1] for t in bline),
-                        max(t[3] for t in bline),
-                        _split(bline, cuts),
-                    )
-                    for bline in body_lines
-                ]
-                body_rows = _merge_wrapped_body_rows(body_entries)
-                if not body_rows:
-                    continue
-                yield (left, top, right, bottom), [merged_header, *body_rows]
+            merged_header = [""] * (len(cuts) + 1)
+            for hline in header_lines:
+                for col_i, cell in enumerate(_split(hline, cuts)):
+                    merged_header[col_i] = f"{merged_header[col_i]} {cell}".strip()
+            body_entries = [
+                (
+                    min(t[4] for t in bline),
+                    min(t[1] for t in bline),
+                    max(t[3] for t in bline),
+                    _split(bline, cuts),
+                )
+                for bline in body_lines
+            ]
+            body_rows = _merge_wrapped_body_rows(body_entries)
+            if not body_rows:
+                continue
+            yield (left, top, right, bottom), [merged_header, *body_rows]
 
 
 def _attach(lines, box, above, pattern):
@@ -386,7 +390,38 @@ def _attach(lines, box, above, pattern):
                 if -6.0 <= dist <= 72.0:
                     neighbors.append((max(dist, 0.0), i))
     nearest = min(neighbors, default=None)
-    return lines.pop(nearest[1])[1] if nearest else ""
+    if not nearest:
+        return ""
+    anchor_r, anchor_t, anchor_blk = lines.pop(nearest[1])
+    parts = [anchor_t]
+    last_r = anchor_r
+    # Collect contiguous wrapped continuation lines belonging to the same caption/footnote block.
+    while True:
+        line_h = max(last_r.y1 - last_r.y0, 8.0)
+        cont_idx = None
+        for i, (r, t, blk) in enumerate(lines):
+            if blk != anchor_blk or _is_heading(t) or _CAPTION_RE.match(t) or _FOOTNOTE_RE.match(t):
+                continue
+            cy = (r.y0 + r.y1) / 2
+            if (above and cy > box.y0) or (not above and cy < box.y1):
+                continue
+            gap = r.y0 - last_r.y1
+            if above:
+                is_wrap = gap <= 0.65 * line_h
+            else:
+                is_wrap = gap <= 0.65 * line_h and (
+                    (not _SENTENCE_END.search(parts[-1]) and not t[0].isupper())
+                    or parts[-1].endswith((",", ";", ":", "-", "，", "；", "："))
+                )
+            if -2.0 <= gap and is_wrap and r.x1 >= box.x0 - 4 and r.x0 <= box.x1 + 4:
+                cont_idx = i
+                break
+        if cont_idx is None:
+            break
+        cont_r, cont_t, _ = lines.pop(cont_idx)
+        parts.append(cont_t)
+        last_r = cont_r
+    return " ".join(parts)
 
 
 def _reassemble_prose_blocks(fitz, lines):
