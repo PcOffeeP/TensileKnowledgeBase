@@ -13,7 +13,8 @@ TensileKnowledgeBase/
 ├── pyproject.toml                 # uv 项目配置与按阶段可选依赖组 (curves / rag / docling / kg / dev)
 ├── compose.yaml                   # 本地按需启动的 Neo4j 5 Community 容器配置
 ├── config/
-│   └── sources.example.yaml       # 外部只读数据源路径示例（本地复制为 sources.local.yaml 使用）
+│   ├── sources.example.yaml       # 外部只读数据源路径示例（本地复制为 sources.local.yaml 使用）
+│   └── datasets/                  # 声明式标量表/公开曲线映射配置与金属/陶瓷规则框架 YAML
 ├── data/
 │   ├── standards/                 # 人工整理的标准核心判据摘要 YAML（严禁存放受版权保护的标准全文 PDF）
 │   ├── eval/                      # 检索评测问题集与标准答案出处（Stage 2 填充）
@@ -26,8 +27,12 @@ TensileKnowledgeBase/
 │   ├── audit.py                   # 只读全库不变量与 docs/results 合规审计器
 │   ├── review.py                  # 只读复核队列查询（隔离合成样本）与人工裁决追加写入
 │   ├── config.py                  # 配置、外部只读源与产物写路径白名单守卫
+│   ├── datasets/                  # 声明式标量/曲线数据集配置契约与 CSV/XLSX 只读读取器
+│   ├── curves/                    # 曲线通道单位归一化、原子落盘与描述性特征提取引擎
 │   ├── ingest/
-│   │   └── visual_csv.py          # 28 列真实/合成视觉 CSV 只读导入与 6 类自动提醒生成
+│   │   ├── visual_csv.py          # 28 列真实/合成视觉 CSV 只读导入与 6 类自动提醒生成
+│   │   ├── scalar_table.py        # 工艺-标量性能表隔离导入器（仅写 scalar_benchmarks）
+│   │   └── curves.py              # 公开拉伸曲线归一化入库与复核标记生成
 │   ├── domain/
 │   │   ├── enums.py               # 模态、应变方式、五态视觉标签、复核状态、自动标记与证据层级
 │   │   └── models.py              # Pydantic v2 领域契约与跨字段不变量校验
@@ -39,6 +44,7 @@ TensileKnowledgeBase/
 │   ├── test_bootstrap_and_contracts.py
 │   ├── test_migrations_and_audit.py
 │   ├── test_visual_ingest_and_review.py
+│   ├── test_curves_and_scalar.py
 │   └── test_pr_workflow.py
 └── var/                           # 运行时主库 (tensile_kb.db) 与可重建索引目录（已被 Git 忽略）
 ```
