@@ -10,7 +10,11 @@ from tensile_kb.config import (
     assert_writable_db_path,
     find_project_root,
 )
-from tensile_kb.curves.channels import normalize_channels, write_normalized_channels_atomic
+from tensile_kb.curves.channels import (
+    normalize_channels,
+    render_normalized_channels_bytes,
+    write_normalized_channels_atomic,
+)
 from tensile_kb.curves.extract import CURVE_RULE_VERSION, EXTRACTOR_VERSION, extract_curve_features
 from tensile_kb.datasets.config import CurveDatasetConfig
 from tensile_kb.db.connection import init_database, sqlite_session
@@ -33,8 +37,28 @@ def _snapshot(directory, pattern):
             rel = path.relative_to(directory)
             files[rel] = digest(path.read_bytes())
     if not files:
+        # Empty snapshots fail closed and preserve existing DB records rather than wiping a dataset.
         raise ValueError("no matching curve files")
     return files
+
+
+def _is_protected_record(conn, rid: str) -> bool:
+    if (
+        conn.execute(
+            "SELECT 1 FROM validity_reviews "
+            "WHERE record_id=? AND entry_kind='human_verdict' LIMIT 1",
+            (rid,),
+        ).fetchone()
+        is not None
+    ):
+        return True
+    return (
+        conn.execute(
+            "SELECT 1 FROM kg_assertions WHERE experiment_record_id=? LIMIT 1",
+            (rid,),
+        ).fetchone()
+        is not None
+    )
 
 
 def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root=None):
@@ -163,32 +187,23 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                 source_id = rel.as_posix()
                 rid = f"{cfg.dataset_id}::{source_id}"
                 old = conn.execute(
-                    "SELECT source_file_rel, file_sha256, source_sheet FROM curve_records WHERE record_id=?",
+                    "SELECT source_file_rel, file_sha256, source_sheet, "
+                    "stress_convention, strain_method, normalized_channels_sha256 "
+                    "FROM curve_records WHERE record_id=?",
                     (rid,),
                 ).fetchone()
                 if old and old[0] != rel.as_posix():
                     raise ValueError("source file identity changed")
-                if old and (old[1] != checksum or old[2] != cfg.sheet_name):
-                    has_human = (
-                        conn.execute(
-                            "SELECT 1 FROM validity_reviews "
-                            "WHERE record_id=? AND entry_kind='human_verdict' LIMIT 1",
-                            (rid,),
-                        ).fetchone()
-                        is not None
+                protected = bool(old) and _is_protected_record(conn, rid)
+                if protected and (
+                    old[1] != checksum
+                    or old[2] != cfg.sheet_name
+                    or old[3] != cfg.stress_convention
+                    or old[4] != cfg.strain_method
+                ):
+                    raise ValueError(
+                        f"Cannot change source content, sheet, or mechanics metadata for protected curve {rid}"
                     )
-                    has_kg = (
-                        conn.execute(
-                            "SELECT 1 FROM kg_assertions WHERE experiment_record_id=? LIMIT 1",
-                            (rid,),
-                        ).fetchone()
-                        is not None
-                    )
-                    if has_human or has_kg:
-                        raise ValueError(
-                            f"Cannot overwrite curve source content or sheet for {rid} "
-                            "with existing human verdict or KG assertion"
-                        )
                 source = (directory / rel).resolve()
                 if not source.is_relative_to(directory):
                     raise ValueError("curve input escapes source directory")
@@ -196,6 +211,13 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                 if digest(data) != checksum:
                     raise ValueError("curve input changed during import")
                 rows = normalize_channels(data, cfg)
+                channel_payload = render_normalized_channels_bytes(rows)
+                channel_hash = digest(channel_payload)
+                if protected and old[5] != channel_hash:
+                    raise ValueError(
+                        f"Cannot change normalized curve channels for protected curve {rid} "
+                        "(e.g. column mapping, units, or cross_section_area_mm2)"
+                    )
                 features, flags = extract_curve_features(rows, cfg)
                 # Collision-free batch-scoped filename derived from full relative path + hash.
                 safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", rel.name)
@@ -205,7 +227,7 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                     raise ValueError(f"normalized channel target collision: {target}")
                 seen_targets.add(target)
                 artifact, channel_hash = write_normalized_channels_atomic(
-                    target, rows, project_root=root
+                    target, rows, project_root=root, payload=channel_payload
                 )
                 created.append(artifact)
                 portable = (

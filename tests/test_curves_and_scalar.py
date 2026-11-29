@@ -700,3 +700,93 @@ def test_kg_bound_curve_and_same_xlsx_sheet_switch_are_protected(tmp_path):
             "SELECT peak_stress_mpa FROM curve_records WHERE record_id=?", (rid,)
         ).fetchone()[0]
         assert peak == pytest.approx(90.0)
+
+
+@pytest.mark.curves
+def test_protected_curve_blocks_normalization_config_mutation_same_bytes(tmp_path):
+    pytest.importorskip("numpy")
+    inputs, outputs, db, config = (
+        tmp_path / "inputs",
+        tmp_path / "out",
+        tmp_path / "kb.db",
+        tmp_path / "cfg.yaml",
+    )
+    inputs.mkdir()
+    (inputs / "load_curve.csv").write_text(
+        "strain,load\n0.0005,20\n0.001,40\n0.0015,60\n0.002,80\n0.0025,100\n0.02,900\n"
+    )
+    cfg = yaml.safe_load(PEEK.read_bytes())
+    cfg.update(
+        stress_convention="engineering",
+        cross_section_area_mm2=10.0,
+        columns={
+            "strain": {"source_column": "strain", "unit": "ratio"},
+            "load_n": {"source_column": "load", "unit": "N"},
+        },
+    )
+    config.write_text(yaml.safe_dump(cfg))
+    args = [
+        "ingest",
+        "curves",
+        "--config",
+        config,
+        "--input-dir",
+        inputs,
+        "--channels-dir",
+        outputs,
+        "--db",
+        db,
+    ]
+    cli(*args)
+    rid = "zenodo.15462543::load_curve.csv"
+    with sqlite_session(db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT peak_stress_mpa FROM curve_records WHERE record_id=?", (rid,)
+        ).fetchone()[0] == pytest.approx(90.0)
+
+    # Record a human verdict locking this curve's normalized data semantics.
+    cli(
+        "review",
+        "decide",
+        rid,
+        "--verdict",
+        "valid",
+        "--reviewer",
+        "tester",
+        "--rationale",
+        "90 MPa verified",
+        "--db",
+        db,
+    )
+
+    # Same raw bytes, changing cross_section_area_mm2 from 10 -> 20 (90 MPa -> 45 MPa) must fail closed.
+    cfg["cross_section_area_mm2"] = 20.0
+    config.write_text(yaml.safe_dump(cfg))
+    cli(*args, ok=False)
+    with sqlite_session(db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT peak_stress_mpa FROM curve_records WHERE record_id=?", (rid,)
+        ).fetchone()[0] == pytest.approx(90.0)
+
+    # Same raw bytes and area, changing strain_method must fail closed.
+    orig_strain_method = cfg["strain_method"]
+    cfg["cross_section_area_mm2"] = 10.0
+    cfg["strain_method"] = (
+        "crosshead_displacement" if orig_strain_method != "crosshead_displacement" else "extensometer"
+    )
+    config.write_text(yaml.safe_dump(cfg))
+    cli(*args, ok=False)
+
+    # Restoring area + strain_method and changing only extraction.strain_range must succeed.
+    cfg["strain_method"] = orig_strain_method
+    cfg["extraction"] = {"strain_range": [0.0005, 0.002]}
+    config.write_text(yaml.safe_dump(cfg))
+    cli(*args)
+    with sqlite_session(db, readonly=True) as conn:
+        assert conn.execute(
+            "SELECT peak_stress_mpa FROM curve_records WHERE record_id=?", (rid,)
+        ).fetchone()[0] == pytest.approx(90.0)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM validity_reviews WHERE record_id=? AND entry_kind='human_verdict'",
+            (rid,),
+        ).fetchone()[0] == 1

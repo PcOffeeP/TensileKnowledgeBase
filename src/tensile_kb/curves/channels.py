@@ -1,5 +1,6 @@
 import csv
 import hashlib
+import io
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -38,23 +39,28 @@ def normalize_channels(data, cfg):
     return rows
 
 
+def render_normalized_channels_bytes(rows) -> bytes:
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=list(UNITS))
+    writer.writeheader()
+    writer.writerows(rows)
+    return buf.getvalue().encode("utf-8")
+
+
 def write_normalized_channels_atomic(
-    target_path: Path, rows, *, project_root=None
+    target_path: Path, rows, *, project_root=None, payload: bytes | None = None
 ) -> tuple[Path, str]:
     resolved = assert_writable_artifact_path(
         target_path, kind="normalized_channels", project_root=project_root
     )
+    data = payload if payload is not None else render_normalized_channels_bytes(rows)
+    checksum = hashlib.sha256(data).hexdigest()
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(
-        dir=resolved.parent, delete=False, mode="w", encoding="utf-8", newline=""
-    ) as stream:
+    with NamedTemporaryFile(dir=resolved.parent, delete=False, mode="wb") as stream:
         tmp = Path(stream.name)
         try:
-            writer = csv.DictWriter(stream, fieldnames=list(UNITS))
-            writer.writeheader()
-            writer.writerows(rows)
+            stream.write(data)
             stream.close()
-            checksum = hashlib.sha256(tmp.read_bytes()).hexdigest()
             os.replace(tmp, resolved)
         finally:
             tmp.unlink(missing_ok=True)
