@@ -79,7 +79,7 @@ uv run tkb doctor
 uv run tkb audit --strict
 ```
 
-*(具备许可的 OA 论文清单参考 `config/datasets/oa_papers_manifest.example.yaml`，装好 `--extra rag` 后运行 `uv run tkb ingest papers --manifest <清单.yaml>` 即可完成正文与三线表切片入库。)*
+*(注：`tkb ingest standards` 默认按 `data/standards/standards_seed.yaml` 执行全量对账而非增量追加；若使用独立人工转正清单，请始终显式传 `--file <清单.yaml>`。具备许可的 OA 论文清单参考 `config/datasets/oa_papers_manifest.example.yaml`，装好 `--extra rag` 后运行 `uv run tkb ingest papers --manifest <清单.yaml>` 即可完成正文与三线表切片入库。)*
 
 ### 3. 运行离线契约、迁移与审计测试
 

@@ -59,9 +59,11 @@ def _standard(entry, eligible, protected):
 
 
 def _paper(entry, eligible, protected, roots):
-    matches = []
-    seen = set()
-    if entry.local_rel_path:
+    data = None
+    digest = None
+    if entry.fulltext_allowed:
+        matches = []
+        seen = set()
         for root in roots:
             file = (root / entry.local_rel_path).resolve()
             if not file.is_relative_to(root):
@@ -69,21 +71,18 @@ def _paper(entry, eligible, protected, roots):
             if file.is_file() and file not in seen:
                 seen.add(file)
                 matches.append(file)
-    if len(matches) > 1:
-        raise ValueError(f"ambiguous local_rel_path: {entry.local_rel_path}")
-    if entry.local_rel_path and not matches:
-        raise ValueError(f"local_rel_path not found: {entry.local_rel_path}")
-    data = None
-    digest = None
-    if matches:
+        if len(matches) > 1:
+            raise ValueError(f"ambiguous local_rel_path: {entry.local_rel_path}")
+        if not matches:
+            raise ValueError(f"local_rel_path not found: {entry.local_rel_path}")
         with matches[0].open("rb") as stream:
-            if eligible and entry.fulltext_allowed:
+            if eligible:
                 data = stream.read()  # hash and parse the exact same bytes
                 digest = hashlib.sha256(data).hexdigest()
             else:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if entry.expected_sha256 and digest != entry.expected_sha256:
-        raise ValueError("expected_sha256 mismatch")
+        if entry.expected_sha256 and digest != entry.expected_sha256:
+            raise ValueError("expected_sha256 mismatch")
     if protected and (
         protected["file_sha256"] != digest
         or protected["doi"] != entry.doi
@@ -100,7 +99,7 @@ def _paper(entry, eligible, protected, roots):
         chunks = chunking.chunk_document(
             entry.source_id, chunking.extract_pdf_pages_pymupdf(data), entry.material_class
         )
-    elif eligible and entry.manual_summary:
+    elif eligible and not entry.fulltext_allowed and entry.manual_summary:
         chunks = [
             chunking.make_chunk(
                 entry.source_id,
@@ -115,6 +114,21 @@ def _paper(entry, eligible, protected, roots):
             )
         ]
     return source, chunks
+
+
+def fetch_formal_retrieval_chunks(conn):
+    """Canonical formal-corpus query: strictly human_approved sources and copyright-compliant chunks."""
+    return conn.execute(
+        """
+        SELECT c.*, s.source_kind, s.title, s.standard_code, s.standard_version, s.doi, s.year
+        FROM retrieval_chunks c
+        JOIN knowledge_sources s ON s.source_id = c.source_id
+        WHERE s.review_status = 'human_approved'
+          AND NOT (s.source_kind = 'standard_summary' AND (s.fulltext_allowed != 0 OR c.origin_type != 'manual_summary'))
+          AND NOT (s.fulltext_allowed = 0 AND c.origin_type != 'manual_summary')
+        ORDER BY c.source_id, c.chunk_index
+        """
+    ).fetchall()
 
 
 def _reconcile(db, entries, kind, version, prepare, include_draft):
@@ -154,8 +168,11 @@ def _reconcile(db, entries, kind, version, prepare, include_draft):
                 include_draft and e.review_status == "draft_unverified"
             )
             refs = references(sid) if old else set()
-            if e.review_status != "human_approved" and "human_approved" in refs:
-                raise ValueError(f"cannot demote approved KG source: {sid}")
+            if refs and (
+                (old["review_status"] == "human_approved" and e.review_status != "human_approved")
+                or e.review_status == "rejected"
+            ):
+                raise ValueError(f"cannot demote KG-referenced source: {sid}")
             source, chunks = prepare(e, eligible, old if refs else None)
             if not eligible or (old and old["fulltext_allowed"] != source.fulltext_allowed):
                 conn.execute("DELETE FROM retrieval_chunks WHERE source_id=?", (sid,))

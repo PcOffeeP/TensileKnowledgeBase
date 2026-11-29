@@ -34,6 +34,8 @@ class AuditReport:
 _QUERIES = {
     "zero_rejected_source_chunks": """SELECT 1 FROM retrieval_chunks c JOIN knowledge_sources s
         USING(source_id) WHERE s.review_status='rejected'""",
+    "zero_unapproved_source_chunks": """SELECT 1 FROM retrieval_chunks c JOIN knowledge_sources s
+        USING(source_id) WHERE s.review_status!='human_approved'""",
     "zero_paired_self_test": """SELECT 1 FROM datasets WHERE data_modality='paired_self_test'
         UNION ALL SELECT 1 FROM experiment_records WHERE data_modality='paired_self_test'""",
     "zero_scalar_in_experiments": """SELECT 1 FROM experiment_records JOIN datasets USING(dataset_id)

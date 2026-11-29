@@ -420,8 +420,14 @@ class OAPaperEntryContract(ReviewedSourceContract):
     @model_validator(mode="after")
     def _license_gate(self):
         self.doi = self.doi.lower()
-        if self.fulltext_allowed and not (self.license_note and self.local_rel_path):
-            raise ValueError("fulltext_allowed requires license_note and local_rel_path")
+        if self.fulltext_allowed:
+            if not (self.license_note and self.local_rel_path):
+                raise ValueError("fulltext_allowed requires license_note and local_rel_path")
+        elif self.local_rel_path is not None or self.expected_sha256 is not None:
+            raise ValueError(
+                "fulltext_allowed=False forbids local_rel_path and expected_sha256; "
+                "unlicensed entries may only store metadata and manual_summary"
+            )
         return self
 
 
