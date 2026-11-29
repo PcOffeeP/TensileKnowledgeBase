@@ -79,28 +79,31 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
             )
             if noop:
                 placeholders = ",".join("?" for _ in current_rids)
-                existing_paths = [
-                    r[0]
-                    for r in conn.execute(
-                        f"SELECT c.normalized_channels_path FROM curve_records c "
-                        f"WHERE c.record_id IN ({placeholders})",
-                        current_rids,
-                    )
-                    if r[0]
-                ]
-                missing_artifacts = [
-                    p
-                    for p in existing_paths
-                    if not (root / p).is_file() and not (db.parent / p).is_file()
-                ]
-                if len(existing_paths) == len(current_rids) and not missing_artifacts:
+                existing_artifacts = conn.execute(
+                    f"SELECT c.normalized_channels_path, c.normalized_channels_sha256 "
+                    f"FROM curve_records c WHERE c.record_id IN ({placeholders})",
+                    current_rids,
+                ).fetchall()
+
+                def _artifact_valid(rel_path: str | None, expected_sha: str | None) -> bool:
+                    if not rel_path or not expected_sha:
+                        return False
+                    for base in (root, db.parent):
+                        candidate = base / rel_path
+                        if candidate.is_file():
+                            return digest(candidate.read_bytes()) == expected_sha
+                    return False
+
+                if len(existing_artifacts) == len(current_rids) and all(
+                    _artifact_valid(r[0], r[1]) for r in existing_artifacts
+                ):
                     return {
                         "batch_id": batch,
                         "dataset_id": cfg.dataset_id,
                         "skipped_noop": True,
                         "row_count": len(files),
                     }
-                # Normalized artifacts were lost on disk; force a clean rebuild batch.
+                # Normalized artifacts were lost or corrupted on disk; force a clean rebuild batch.
                 batch, _ = begin_batch(
                     conn,
                     cfg,
@@ -160,10 +163,24 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                 source_id = rel.as_posix()
                 rid = f"{cfg.dataset_id}::{source_id}"
                 old = conn.execute(
-                    "SELECT source_file_rel FROM curve_records WHERE record_id=?", (rid,)
+                    "SELECT source_file_rel, file_sha256 FROM curve_records WHERE record_id=?",
+                    (rid,),
                 ).fetchone()
                 if old and old[0] != rel.as_posix():
                     raise ValueError("source file identity changed")
+                if old and old[1] != checksum:
+                    has_human = (
+                        conn.execute(
+                            "SELECT 1 FROM validity_reviews "
+                            "WHERE record_id=? AND entry_kind='human_verdict' LIMIT 1",
+                            (rid,),
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_human:
+                        raise ValueError(
+                            f"Cannot overwrite curve source content for {rid} with existing human verdict"
+                        )
                 source = (directory / rel).resolve()
                 if not source.is_relative_to(directory):
                     raise ValueError("curve input escapes source directory")

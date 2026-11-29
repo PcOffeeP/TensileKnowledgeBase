@@ -138,17 +138,39 @@ def test_curve_review_and_rollback(tmp_path):
         human = c.execute(
             "SELECT review_id FROM validity_reviews WHERE entry_kind='human_verdict'"
         ).fetchone()[0]
-    source.write_text(data.replace(".02,61", ".02,85").replace(".03,95", ".03,96"))
-    cli(*args)
-    with sqlite_session(db) as c:
+    # Re-importing the SAME curve file with updated extraction config preserves human verdict & reconciles auto-flags.
+    relaxed_cfg_path = tmp_path / "relaxed_peek.yaml"
+    relaxed_cfg = yaml.safe_load(PEEK.read_bytes())
+    relaxed_cfg["extraction"]["pre_peak_slip_drop_ratio"] = 0.50
+    relaxed_cfg_path.write_text(yaml.safe_dump(relaxed_cfg))
+    relaxed_args = [
+        "ingest",
+        "curves",
+        "--config",
+        relaxed_cfg_path,
+        "--input-dir",
+        inputs,
+        "--channels-dir",
+        outputs,
+        "--db",
+        db,
+    ]
+    cli(*relaxed_args)
+    with sqlite_session(db, readonly=True) as c:
         assert [x[0] for x in c.execute("SELECT review_id FROM validity_reviews")] == [human]
-        assert c.execute("SELECT peak_stress_mpa FROM curve_records").fetchone()[0] == 96
+    # Overwriting the reviewed curve file's raw content must fail closed so old verdict never applies to new data.
+    source.write_text(data.replace(".02,61", ".02,85").replace(".03,95", ".03,96"))
+    cli(*relaxed_args, ok=False)
+    # Restoring original bytes and testing DB-trigger rollback leaves normalized outputs clean.
+    source.write_text(data)
+    with sqlite_session(db) as c:
+        assert c.execute("SELECT peak_stress_mpa FROM curve_records").fetchone()[0] == 95
         c.execute(
             "CREATE TRIGGER reject BEFORE INSERT ON curve_records BEGIN SELECT RAISE(ABORT,'fail'); END"
         )
     before = {p: p.read_bytes() for p in outputs.rglob("*.csv")}
     (inputs / "another.csv").write_text(data)
-    cli(*args, ok=False)
+    cli(*relaxed_args, ok=False)
     assert {p: p.read_bytes() for p in outputs.rglob("*.csv")} == before
     scalar = tmp_path / "scalar.csv"
     scalar.write_text("temperature,strength\n350,95\n")
@@ -431,15 +453,16 @@ def test_load_drop_prefers_load_channel_and_collision_free_artifacts_and_missing
         ]
         assert "curve_pre_peak_load_drop" in flags
 
-        # Deleting one normalized artifact must cause re-import to rebuild rather than skipped_noop.
-        (tmp_path / sample_csv_row["normalized_channels_path"]).unlink()
+        # Truncating/corrupting one normalized artifact must also trigger rebuild rather than skipped_noop.
+        (tmp_path / sample_csv_row["normalized_channels_path"]).write_text("corrupted")
     rebuild = json.loads(cli(*args))
     assert not rebuild["skipped_noop"]
     with sqlite_session(db, readonly=True) as conn:
-        rebuilt_path = conn.execute(
-            "SELECT normalized_channels_path FROM curve_records WHERE source_file_rel='sample.csv'"
-        ).fetchone()[0]
-        assert (tmp_path / rebuilt_path).is_file()
+        rebuilt_path, rebuilt_sha = conn.execute(
+            "SELECT normalized_channels_path, normalized_channels_sha256 "
+            "FROM curve_records WHERE source_file_rel='sample.csv'"
+        ).fetchone()
+        assert hashlib.sha256((tmp_path / rebuilt_path).read_bytes()).hexdigest() == rebuilt_sha
 
 
 @pytest.mark.curves
@@ -533,5 +556,43 @@ def test_xlsx_truncated_dimension_tag_reads_all_rows(tmp_path):
     cfg_path.write_text(yaml.safe_dump(cfg))
     db = tmp_path / "xlsx_dim.db"
     cli("ingest", "scalar", "--config", cfg_path, "--file", patched, "--db", db)
+    with sqlite_session(db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM scalar_benchmarks").fetchone()[0] == 2
+
+
+@pytest.mark.curves
+def test_xlsx_short_optional_row_padding_and_uncached_formula_rejection(tmp_path):
+    xl = pytest.importorskip("openpyxl")
+    cfg = yaml.safe_load(SCALAR.read_bytes())
+    cfg["file_format"] = "xlsx"
+    cfg["process_param_columns"]["note_opt"] = {
+        "source_column": "note",
+        "value_type": "str",
+        "required": False,
+    }
+    cfg_path = tmp_path / "scalar_opt.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    db = tmp_path / "opt.db"
+
+    # Row 1 has 3 cells, Row 2 omits trailing optional 'note' cell (only 2 cells written in XML).
+    source = tmp_path / "short_row.xlsx"
+    book = xl.Workbook()
+    ws = book.active
+    ws.append(["temperature", "strength", "note"])
+    ws.append([350, 90, "ok"])
+    ws.append([380, 95])
+    book.save(source)
+    cli("ingest", "scalar", "--config", cfg_path, "--file", source, "--db", db)
+    with sqlite_session(db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM scalar_benchmarks").fetchone()[0] == 2
+
+    # Replacing row 2 with uncached formulas must fail closed rather than dropping row 2 as blank.
+    book2 = xl.Workbook()
+    ws2 = book2.active
+    ws2.append(["temperature", "strength", "note"])
+    ws2.append([350, 90, "ok"])
+    ws2.append(["=350+30", "=90+5"])
+    book2.save(source)
+    cli("ingest", "scalar", "--config", cfg_path, "--file", source, "--db", db, ok=False)
     with sqlite_session(db, readonly=True) as conn:
         assert conn.execute("SELECT COUNT(*) FROM scalar_benchmarks").fetchone()[0] == 2
