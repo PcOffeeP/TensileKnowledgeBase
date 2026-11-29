@@ -12,6 +12,7 @@ from uuid import uuid4
 from pydantic import ConfigDict
 
 from tensile_kb.audit import _has_private_path
+from tensile_kb.config import load_external_sources
 from tensile_kb.db.connection import init_database, sqlite_session
 from tensile_kb.domain.enums import DatasetOrigin
 from tensile_kb.domain.enums import VisualAutoFlagCode as Flag
@@ -82,7 +83,7 @@ RULES = (
 class _VisualRecord(ExperimentRecordContract):
     # All identifiers are generated or trimmed before validation. Material labels
     # are source data and must retain even their original whitespace.
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False, allow_inf_nan=False)
 
 
 @dataclass
@@ -212,10 +213,44 @@ def _parse_row(dataset, batch_id, key, raw):
     return record, sample, flags
 
 
+def _matches_synthetic_manifest(manifest_path: Path, digest: str) -> bool:
+    if not manifest_path.is_file():
+        return False
+    try:
+        root = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return (
+            isinstance(root, dict)
+            and root.get("schema") == "tensile-video-dataset/v1"
+            and root.get("validation_dataset", {}).get("labels", {}).get("sha256") == digest
+        )
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _guard_source_origin_crossover(path: Path, digest: str, *, synthetic: bool) -> None:
+    resolved = path.expanduser().resolve()
+    known = load_external_sources()
+    if not synthetic:
+        if resolved == known["synthetic_visual_csv"].resolve():
+            raise ValueError("Refusing to ingest configured synthetic visual CSV as real_experiment")
+        for candidate_manifest in (
+            resolved.parent / "manifest.json",
+            known["synthetic_manifest_json"].resolve(),
+        ):
+            if _matches_synthetic_manifest(candidate_manifest, digest):
+                raise ValueError(
+                    "Refusing to ingest a synthetic visual dataset matching manifest.json as real_experiment"
+                )
+    elif resolved == known["real_visual_csv"].resolve():
+        raise ValueError("Refusing to ingest configured real visual CSV as synthetic_geometry")
+
+
 def _prepare(path, synthetic, manifest_path):
     # Hash and parse the same bytes, even if a producer replaces the source file.
-    snapshot = path.read_bytes()
+    resolved_path = path.expanduser().resolve()
+    snapshot = resolved_path.read_bytes()
     digest = hashlib.sha256(snapshot).hexdigest()
+    _guard_source_origin_crossover(resolved_path, digest, synthetic=synthetic)
     with io.TextIOWrapper(io.BytesIO(snapshot), encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream, strict=True)
         header = reader.fieldnames or []
@@ -232,6 +267,7 @@ def _prepare(path, synthetic, manifest_path):
     if synthetic:
         _check_manifest(manifest_path, digest, header, ids, rows)
     name = "synthetic_visual_csv" if synthetic else "real_visual_csv"
+    source_path_sha256 = hashlib.sha256(str(resolved_path).encode("utf-8")).hexdigest()
     dataset = DatasetContract(
         dataset_id=SYNTHETIC_VISUAL_DATASET_ID if synthetic else REAL_VISUAL_DATASET_ID,
         origin=DatasetOrigin.SYNTHETIC_GEOMETRY if synthetic else DatasetOrigin.REAL_EXPERIMENT,
@@ -239,6 +275,7 @@ def _prepare(path, synthetic, manifest_path):
         name=name,
         source_uri=f"external://{name}",
         source_sha256=digest,
+        metadata={"source_path_sha256": source_path_sha256},
     )
     batch_id = uuid4().hex
     return Batch(
@@ -263,6 +300,21 @@ def _store_model(conn, table, model, conflict):
 def _store_batch(conn, batch):
     ds = batch.dataset
     key = (ds.dataset_id, IMPORTER_VERSION, ds.source_sha256)
+    identity = conn.execute(
+        "SELECT data_modality, origin, metadata_json FROM datasets WHERE dataset_id=?",
+        (ds.dataset_id,),
+    ).fetchone()
+    if identity:
+        if (identity[0], identity[1]) != (ds.data_modality, ds.origin):
+            raise ValueError("Existing dataset identity mismatch")
+        existing_meta = json.loads(identity[2]) if identity[2] else {}
+        existing_path_sha = existing_meta.get("source_path_sha256")
+        incoming_path_sha = ds.metadata.get("source_path_sha256")
+        if existing_path_sha and incoming_path_sha and existing_path_sha != incoming_path_sha:
+            raise ValueError(
+                f"Source path mismatch for existing dataset {ds.dataset_id}: "
+                "refusing to overwrite records from a different source CSV"
+            )
     latest = conn.execute(
         "SELECT batch_id, importer_version, source_sha256 FROM ingest_batches "
         "WHERE dataset_id=? AND status='succeeded' ORDER BY rowid DESC LIMIT 1",
@@ -270,11 +322,6 @@ def _store_batch(conn, batch):
     ).fetchone()
     if latest and (latest[1], latest[2]) == (IMPORTER_VERSION, ds.source_sha256):
         return {"dataset_id": ds.dataset_id, "batch_id": latest[0], "skipped_noop": True}
-    identity = conn.execute(
-        "SELECT data_modality,origin FROM datasets WHERE dataset_id=?", (ds.dataset_id,)
-    ).fetchone()
-    if identity and tuple(identity) != (ds.data_modality, ds.origin):
-        raise ValueError("Existing dataset identity mismatch")
     _store_model(
         conn,
         "datasets",

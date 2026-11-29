@@ -97,7 +97,15 @@ def manifest(path, csv_path, **changes):
             items = val
         else:
             (data["labels"] if key in data["labels"] else data)[key] = val
-    path.write_text(json.dumps({"validation_dataset": data, "items": items}))
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "tensile-video-dataset/v1",
+                "validation_dataset": data,
+                "items": items,
+            }
+        )
+    )
     return path
 
 
@@ -418,6 +426,79 @@ def test_effective_verdict_uses_monotonic_sequence_not_wall_clock(tmp_path):
     assert show["effective_human_verdict"] == "invalid"
     assert [v["human_verdict"] for v in show["human_verdicts"]] == ["valid", "invalid"]
     assert listing["records"][0]["effective_human_verdict"] == "invalid"
+
+
+def test_reimport_rejects_different_source_csv_with_same_id_and_rel_path(tmp_path):
+    db = tmp_path / "source_bind.db"
+    dir_a = tmp_path / "source_a"
+    dir_b = tmp_path / "source_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    csv_a = csv_file(dir_a / "real.csv", [row(id="v", video_path="data/videos/v.mp4", 材料类型="金属")])
+    csv_b = csv_file(dir_b / "real.csv", [row(id="v", video_path="data/videos/v.mp4", 材料类型="高分子")])
+
+    cli("ingest", "visual", "--db", db, "--source", "real", "--real-csv", csv_a)
+    cli(
+        "review",
+        "decide",
+        REAL,
+        "--db",
+        db,
+        "--verdict",
+        "valid",
+        "--reviewer",
+        "tester",
+        "--rationale",
+        "verified source A",
+    )
+
+    res = invoke("ingest", "visual", "--db", db, "--source", "real", "--real-csv", csv_b)
+    assert res.exit_code != 0
+    assert "Source path mismatch" in res.output
+    detail = cli("review", "show", REAL, "--db", db)
+    assert detail["record"]["material_class"] == "金属"
+    assert detail["effective_human_verdict"] == "valid"
+
+
+def test_ingest_rejects_synthetic_real_crossover_and_non_finite_floats(tmp_path):
+    db = tmp_path / "crossover.db"
+    syn_dir = tmp_path / "blender_pack"
+    syn_dir.mkdir()
+    syn_csv = csv_file(syn_dir / "labels.csv", [row()])
+    manifest(syn_dir / "manifest.json", syn_csv)
+
+    # Passing a synthetic CSV (accompanied by manifest.json) into --real-csv must fail.
+    res_cross = invoke("ingest", "visual", "--db", db, "--source", "real", "--real-csv", syn_csv)
+    assert res_cross.exit_code != 0
+    assert "synthetic visual dataset" in res_cross.output
+    assert not any(v for k, v in list_table_counts(db).items() if k != "schema_migrations")
+
+    # Configured sibling synthetic CSV passed into --real-csv (if present) must also fail.
+    known = load_external_sources()
+    if known["synthetic_visual_csv"].is_file():
+        res_real_syn = invoke(
+            "ingest",
+            "visual",
+            "--db",
+            db,
+            "--source",
+            "real",
+            "--real-csv",
+            known["synthetic_visual_csv"],
+        )
+        assert res_real_syn.exit_code != 0
+        assert not any(v for k, v in list_table_counts(db).items() if k != "schema_migrations")
+
+    # Non-finite floats (inf / nan) must be rejected so JSON output stays strictly valid.
+    for bad_row in [
+        row(视频时长="inf"),
+        row(断裂时间点="nan"),
+        row(断裂时间范围_下界="inf", 断裂时间范围_上界="inf"),
+    ]:
+        bad_csv = csv_file(tmp_path / "bad_float.csv", [bad_row])
+        res_inf = invoke("ingest", "visual", "--db", db, "--source", "real", "--real-csv", bad_csv)
+        assert res_inf.exit_code != 0
+    assert not any(v for k, v in list_table_counts(db).items() if k != "schema_migrations")
 
 
 def test_sibling_acceptance(tmp_path):
