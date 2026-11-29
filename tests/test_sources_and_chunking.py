@@ -375,6 +375,7 @@ def test_chunk_document_and_numeric_leading_prose():
                 "2.5 mm/min crosshead speed was used",
                 "1. Specimens were tested at 23 °C.",
                 "3 组试样在 90 MPa 下断裂",
+                "5 兆帕时出现裂纹",
             ],
         ),
         ParsedPage(2, ["2.1 Results", table]),
@@ -389,6 +390,7 @@ def test_chunk_document_and_numeric_leading_prose():
         "2.5 mm/min crosshead speed was used",
         "1. Specimens were tested at 23 °C.",
         "3 组试样在 90 MPa 下断裂",
+        "5 兆帕时出现裂纹",
     ):
         assert sentence in joined_prose
     last = chunks[-1]
@@ -506,3 +508,49 @@ def test_pymupdf_two_column_reading_order_and_partitioned_tables(tmp_path):
     assert len(p2_tables) == 1
     assert "Table 2 Valid table" in p2_tables[0].content
     assert "| CF-1 | 180 |" in p2_tables[0].content
+
+
+@pytest.mark.rag
+def test_pymupdf_two_line_unit_header_three_line_wrap_and_two_row_sparse(tmp_path):
+    fitz = pytest.importorskip("fitz")
+    from tensile_kb.knowledge.chunking import chunk_document, extract_pdf_pages_pymupdf
+
+    pdf = tmp_path / "header_and_wrap.pdf"
+    with fitz.open() as doc:
+        # Page 1: 3-column table where header row 2 only has units in cols 2 & 3 (must keep 3 cols!),
+        # plus a 3-line wrapped cell ("PEEK" / "carbon" / "fiber").
+        p1 = doc.new_page()
+        p1.insert_text((50, 60), "Table 1 Three-column units", fontsize=11)
+        for y in (70, 112, 230):
+            p1.draw_line((48, y), (440, y))
+        for x, h in zip((50, 180, 320), ("Specimen", "Modulus", "UTS")):
+            p1.insert_text((x, 86), h, fontsize=11)
+        for x, u in zip((180, 320), ("(GPa)", "(MPa)")):
+            p1.insert_text((x, 102), u, fontsize=11)
+        for x, v in zip((50, 180, 320), ("PEEK-A", "3.6", "90")):
+            p1.insert_text((x, 134), v, fontsize=11)
+        for x, v in zip((50, 180, 320), ("PEEK", "4.5", "120")):
+            p1.insert_text((x, 162), v, fontsize=11)
+        p1.insert_text((50, 176), "carbon", fontsize=11)
+        p1.insert_text((50, 190), "fiber", fontsize=11)
+
+        # Page 2: 2-row table where last row is tightly spaced sparse "PEEK-B |" (no typical_step -> must stay separate!).
+        p2 = doc.new_page()
+        p2.insert_text((50, 60), "Table 2 Sparse two-row", fontsize=11)
+        for y in (70, 100, 160):
+            p2.draw_line((48, y), (440, y))
+        for x, h in zip((50, 220), ("Specimen", "UTS (MPa)")):
+            p2.insert_text((x, 90), h, fontsize=11)
+        for x, v in zip((50, 220), ("PEEK-A", "90")):
+            p2.insert_text((x, 122), v, fontsize=11)
+        p2.insert_text((50, 136), "PEEK-B", fontsize=11)
+        doc.save(pdf)
+
+    chunks = chunk_document("hw", extract_pdf_pages_pymupdf(pdf), "高分子")
+    t1 = next(c for c in chunks if c.page_no == 1 and c.origin_type == "parsed_table")
+    assert "| Specimen | Modulus (GPa) | UTS (MPa) |" in t1.content
+    assert "| PEEK-A | 3.6 | 90 |" in t1.content
+    assert "| PEEK carbon fiber | 4.5 | 120 |" in t1.content
+    t2 = next(c for c in chunks if c.page_no == 2 and c.origin_type == "parsed_table")
+    assert "| PEEK-A | 90 |" in t2.content
+    assert "| PEEK-B |  |" in t2.content

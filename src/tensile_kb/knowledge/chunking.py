@@ -46,7 +46,8 @@ _DOTTED_HEADING = re.compile(
     r"(?:\d+\.\d+(?:\.\d+)*\.?|\d+\.)\s+[A-Z\u4e00-\u9fff]\S*(?:\s+\S+){0,9}"
 )
 _BARE_CJK_HEADING = re.compile(
-    r"\d+\s+(?![个组条根件次种项批份名例篇页行列层段倍度年月日天毫厘微千])[\u4e00-\u9fff]{2,14}"
+    r"\d+\s+(?:摘要|引言|前言|绪论|背景|实验|实验方法|试验方法|材料与方法|试验材料与方法|"
+    r"测试方法|结果|讨论|结果与讨论|试验结果|试验结果与分析|分析与讨论|结论|小结|展望|致谢|参考文献|附录)"
 )
 _SENTENCE_END = re.compile(r"[.?!;。？！；]$")
 _CAPTION_RE = re.compile(r"(?:table|tab\.|表)\s*\d", re.IGNORECASE)
@@ -196,24 +197,28 @@ def _merge_wrapped_body_rows(
     full_steps = [
         body_entries[k][0] - body_entries[k - 1][0]
         for k in range(1, len(body_entries))
-        if sum(bool(c) for c in body_entries[k - 1][3]) >= 2
-        and sum(bool(c) for c in body_entries[k][3]) >= 2
+        if (
+            sum(bool(c) for c in body_entries[k - 1][3]) >= 2
+            and sum(bool(c) for c in body_entries[k][3]) >= 2
+        )
+        or (body_entries[k][1] - body_entries[k - 1][2]) > 0.65 * med_h
     ]
     typical_step = statistics.median(full_steps) if full_steps else None
 
-    def _is_tight_continuation(prev_entry, cur_entry, next_entry) -> bool:
+    def _is_tight_continuation(prev_entry, cur_entry, next_full_entry) -> bool:
         prev_base, _, prev_y1, _ = prev_entry
         cur_base, cur_y0, _, _ = cur_entry
         v_gap = cur_y0 - prev_y1
         base_step = cur_base - prev_base
         if v_gap > 0.65 * med_h:
             return False
-        if next_entry is not None:
-            next_step = next_entry[0] - cur_base
-            return next_step > 0 and base_step <= 0.85 * next_step
         if typical_step is not None:
             return base_step <= 0.85 * typical_step
-        return base_step <= 1.55 * med_h
+        if next_full_entry is not None:
+            next_step = next_full_entry[0] - cur_base
+            return next_step > 0 and base_step <= 0.85 * next_step
+        # Insufficient inter-row spacing evidence: keep independent row rather than merging.
+        return False
 
     merged_rows: list[list[str]] = []
     merged_meta: list[tuple[float, float, float, list[str]]] = []
@@ -222,7 +227,10 @@ def _merge_wrapped_body_rows(
         non_empty = [i for i, cell in enumerate(row) if cell]
         if not non_empty:
             continue
-        next_entry = body_entries[idx + 1] if idx + 1 < len(body_entries) else None
+        next_full = next(
+            (e for e in body_entries[idx + 1 :] if sum(bool(c) for c in e[3]) >= 2),
+            None,
+        )
         if merged_rows:
             prev_row = merged_rows[-1]
             prev_entry = merged_meta[-1]
@@ -230,7 +238,7 @@ def _merge_wrapped_body_rows(
             if (
                 len(non_empty) == 1
                 and len(prev_non_empty) >= 2
-                and _is_tight_continuation(prev_entry, entry, next_entry)
+                and _is_tight_continuation(prev_entry, entry, next_full)
             ):
                 col = non_empty[0]
                 prev_row[col] = f"{prev_row[col]} {row[col]}".strip()
@@ -239,7 +247,7 @@ def _merge_wrapped_body_rows(
             if (
                 len(prev_non_empty) == 1
                 and len(non_empty) >= 2
-                and _is_tight_continuation(prev_entry, entry, next_entry)
+                and _is_tight_continuation(prev_entry, entry, next_full)
             ):
                 for col, cell in enumerate(row):
                     if cell:
@@ -330,16 +338,16 @@ def _three_rule_tables(page, tokens, text_lines):
                 body_lines = [ln for ln in lines if min(t[4] for t in ln) > middle]
                 if not header_lines or not body_lines:
                     continue
-                cuts = []
-                for candidate in (*reversed(header_lines), *body_lines):
+                cuts: list[float] = []
+                for candidate in (*header_lines, *body_lines):
                     ordered_toks = sorted(candidate, key=lambda t: t[0])
-                    cuts = [
+                    cand_cuts = [
                         (a[2] + b[0]) / 2
                         for a, b in itertools.pairwise(ordered_toks)
                         if b[0] - a[2] > 8
                     ]
-                    if cuts:
-                        break
+                    if len(cand_cuts) > len(cuts):
+                        cuts = cand_cuts
                 if not cuts:
                     continue
 
@@ -421,8 +429,9 @@ def _sort_reading_order(ordered, page_width: float):
             left.append(item)
         else:
             right.append(item)
-    is_two_col = bool(left and right) and any(
-        min(lr[0].y1, rr[0].y1) > max(lr[0].y0, rr[0].y0) for lr in left for rr in right
+    is_two_col = bool(left and right) and (
+        any(min(lr[0].y1, rr[0].y1) > max(lr[0].y0, rr[0].y0) for lr in left for rr in right)
+        or any(rr[0].x0 >= mid for rr in right)
     )
     if not is_two_col:
         return sorted(ordered, key=lambda b: (b[0].y0, b[0].x0))
