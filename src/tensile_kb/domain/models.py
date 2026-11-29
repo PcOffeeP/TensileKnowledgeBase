@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -33,9 +34,9 @@ _HEX64_RE = re.compile(SHA256_HEX_PATTERN)
 
 
 class ContractBase(BaseModel):
-    """所有领域契约的统一基类：禁止额外未声明字段并自动裁剪首尾空白."""
+    """所有领域契约的统一基类：禁止额外未声明字段、禁用非有限浮点并自动裁剪首尾空白."""
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
 
 
 def normalize_visual_observation(raw: str | None) -> VisualObservationValue:
@@ -61,7 +62,10 @@ def parse_optional_visual_float(raw: str | None) -> tuple[NumericFieldStatus, fl
     cleaned = raw.strip()
     if cleaned == "无":
         return (NumericFieldStatus.NONE, None)
-    return (NumericFieldStatus.PRESENT, float(cleaned))
+    val = float(cleaned)
+    if not math.isfinite(val):
+        raise ValueError(f"非有限浮点取值不被允许: {raw!r}")
+    return (NumericFieldStatus.PRESENT, val)
 
 
 def parse_optional_visual_int(raw: str | None) -> tuple[NumericFieldStatus, int | None]:

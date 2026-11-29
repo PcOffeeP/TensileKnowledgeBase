@@ -21,7 +21,7 @@
 
 ### PR-1（TKB-01a）— 空库契约收口、顺序迁移器、产物路径守卫、`tkb audit` 与离线 CI
 
-**状态：** 进行中（分支 `work/tkb-01a-core-hardening`）
+**状态：** 已完成（2026-11-29，PR #2 已合并至 `main`）
 
 #### 目标
 趁 12 张业务表为 0 行一次性收口底层 DDL 与 Pydantic 契约缺口，补齐顺序化迁移、产物写路径白名单、只读全库合规审计与远端离线测试 CI。
@@ -38,17 +38,17 @@
 
 ### PR-2（TKB-01b）— 视觉 175 条基线幂等导入与人工复核闭环
 
-**状态：** 待处理
+**状态：** 进行中（分支 `work/tkb-01b-visual-and-review`）
 
 #### 目标
 将 110 条真实 + 65 条 Blender 几何合成视觉标注只读导入 SQLite，并跑通 6 类自动提醒与人工复核 CLI 闭环。
 
-#### 下一步
-- [ ] 实现 `ingest/visual_csv.py`（`utf-8-sig` 按列名校验、Blender `manifest.json` 哈希/行数/列校验、整批事务与 `ON CONFLICT DO UPDATE` 禁 `INSERT OR REPLACE`、合成 4 条陶瓷显式映射与真实 3 条无备注样本保留原分类、6 类 `auto_flag` 与合成复核队列隔离）。
-- [ ] 实现 `tkb review list | show | decide`（默认只列真实/公开实验，人工裁决追加保留历史、最新生效）。
+#### 关键改动
+- [x] 实现 `ingest/visual_csv.py`（`utf-8-sig` 按列名校验、Blender `manifest.json` 哈希/行数/列/成员路径校验、整批事务与 `ON CONFLICT DO UPDATE` 禁 `INSERT OR REPLACE`、合成 4 条陶瓷显式映射与真实 3 条无备注样本保留原分类、6 类 `auto_flag` 与失效标记清理）。
+- [x] 实现 `review.py` 与 `tkb review list | show | decide`（默认隔离合成视频、人工裁决追加保留历史且最新生效、拒绝向合成动画写实验有效性裁决）。
 
 #### 完成标准
-- [ ] 合成 fixture 单测全绿；本机真实导入视觉=175、配对=0、零越权写 `human_verdict`；重导计数不变且不抹除已有人工裁决。
+- [x] 合成 fixture 单测与本机 175 条真实验收全绿（真实 110 + 合成 65、配对=0、零越权写 `human_verdict`、重导无操作且变更重导不抹除既有人工裁决）。
 
 ---
 
