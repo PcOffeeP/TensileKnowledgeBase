@@ -39,15 +39,20 @@ jobs:
               "## 重点审查与风险提示",
           ]
           required_markers_by_section = {
-              "## 准入检查实测结果": [
-                  "uv run --extra dev pytest",
-                  "uv run tkb init-db",
-                  "uv run tkb doctor",
-              ],
               "## 重点审查与风险提示": [
                   "涉及范围",
                   "需要重点核对的点",
                   "已知边界 / 待后续跟进",
+              ],
+          }
+          check_marker_groups = {
+              "## 准入检查实测结果": [
+                  ["bash scripts/verify_worktree.sh"],
+                  [
+                      "uv run --extra dev pytest",
+                      "uv run tkb init-db",
+                      "uv run tkb doctor",
+                  ],
               ],
           }
           placeholder_tokens = [
@@ -87,6 +92,9 @@ jobs:
                   for marker in required_markers_by_section.get(heading, [])
                   if marker not in cleaned
               ]
+              groups = check_marker_groups.get(heading)
+              if groups and not any(all(m in cleaned for m in grp) for grp in groups):
+                  absent.extend(groups[0])
               if absent:
                   missing_markers[heading] = absent
 

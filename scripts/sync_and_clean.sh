@@ -90,14 +90,19 @@ var_dir = Path(sys.argv[1])
 if var_dir.is_symlink() or not var_dir.is_dir():
     sys.exit(1)
 
-entries = [p for p in var_dir.iterdir() if p.name != ".DS_Store"]
+allowed = {"tensile_kb.db", "tensile_kb.db-wal", "tensile_kb.db-shm"}
+entries = []
+for entry in var_dir.iterdir():
+    if entry.is_symlink() or not entry.is_file():
+        sys.exit(1)
+    if entry.name == ".DS_Store":
+        continue
+    if entry.name not in allowed:
+        sys.exit(1)
+    entries.append(entry)
+
 if not entries:
     sys.exit(0)
-
-allowed = {"tensile_kb.db", "tensile_kb.db-wal", "tensile_kb.db-shm"}
-for entry in entries:
-    if entry.is_symlink() or not entry.is_file() or entry.name not in allowed:
-        sys.exit(1)
 
 db_path = var_dir / "tensile_kb.db"
 if not db_path.is_file():
@@ -114,7 +119,7 @@ try:
         tables = [
             row[0]
             for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
             ).fetchall()
         ]
         if "schema_migrations" not in tables:

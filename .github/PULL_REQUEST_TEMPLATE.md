@@ -9,9 +9,8 @@
 
 ## 准入检查实测结果
 
-<!-- 贴出实际运行的本地检查或 CI 检查实测输出（不得凭猜测填写） -->
-- `uv run --extra dev pytest`：
-- `uv run tkb init-db` & `uv run tkb doctor`：
+<!-- 贴出实际运行的本地检查或 CI 检查实测输出（不得凭猜测填写；推荐在 worktree 运行 `bash scripts/verify_worktree.sh` 避免残留 `var/`） -->
+- `bash scripts/verify_worktree.sh`（或 `uv run --extra dev pytest` + `uv run tkb init-db` + `uv run tkb doctor`）：
 - 其他项目专属检查：
 
 ## 重点审查与风险提示
