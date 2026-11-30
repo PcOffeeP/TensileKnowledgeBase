@@ -50,17 +50,12 @@ class Retriever:
         self.embedder = embedder
         self.score_dense = None
 
-    def ranked(self, query, filters, limit):
-        if limit < 1:
-            raise ValueError("candidate_top_k must be positive")
+    def _score_bm25(self, query, ids):
         store = self.store
         docs = store["docs"]
-        ids = [i for i, d in docs.items() if all(d["metadata"][k] == v for k, v in filters.items())]
-        if ids and self.score_dense is None:
-            self.score_dense = scorer(self.directory, self.manifest, self.embedder)
-        dense = self.score_dense(query, ids, filters) if ids else {}
         bm25 = {}
         terms = tokenize(query, self.manifest["tokenizer_backend"])
+        avgdl = store["avgdl"]
         for i in ids:
             d = docs[i]
             total = 0.0
@@ -68,30 +63,104 @@ class Retriever:
                 if tf := d["tf"].get(t):
                     df = store["df"][t]
                     idf = math.log1p((len(docs) - df + 0.5) / (df + 0.5))
-                    avgdl = store["avgdl"]
                     norm = 1 - store["b"] + (store["b"] * d["length"] / avgdl if avgdl > 0 else 0.0)
                     total += idf * tf * (store["k1"] + 1) / (tf + store["k1"] * norm)
             if total > 0:
                 bm25[i] = total
-        dr, br = ranks(dense, limit), ranks(bm25, limit)
+        return bm25
+
+    def _score_dense(self, query, ids, filters):
+        if not ids:
+            return {}
+        if self.score_dense is None:
+            self.score_dense = scorer(self.directory, self.manifest, self.embedder)
+        return self.score_dense(query, ids, filters)
+
+    def ranked(self, query, filters, limit, *, mode="hybrid", min_unique_sources=None):
+        if limit < 1:
+            raise ValueError("candidate_top_k must be positive")
+        docs = self.store["docs"]
+        ids = [i for i, d in docs.items() if all(d["metadata"][k] == v for k, v in filters.items())]
+        want_dense = mode in {"dense", "hybrid", "all"}
+        want_bm25 = mode in {"bm25", "hybrid", "all"}
+        dense = self._score_dense(query, ids, filters) if want_dense else {}
+        bm25 = self._score_bm25(query, ids) if want_bm25 else {}
+
+        if mode == "bm25":
+            br = ranks(bm25, None if min_unique_sources else limit)
+            return {
+                "bm25": [
+                    {
+                        "chunk_id": i,
+                        "source_id": self.sources[i],
+                        "dense_rank": None,
+                        "bm25_rank": br[i],
+                        "hybrid_rank": None,
+                        "rrf_score": None,
+                        "dense_score": None,
+                        "bm25_score": bm25[i],
+                    }
+                    for i in br
+                ]
+            }
+        if mode == "dense":
+            dr = ranks(dense, None if min_unique_sources else limit)
+            return {
+                "dense": [
+                    {
+                        "chunk_id": i,
+                        "source_id": self.sources[i],
+                        "dense_rank": dr[i],
+                        "bm25_rank": None,
+                        "hybrid_rank": None,
+                        "rrf_score": None,
+                        "dense_score": dense[i],
+                        "bm25_score": None,
+                    }
+                    for i in dr
+                ]
+            }
+
+        # Hybrid / all modes: expand hybrid candidate pool if needed so source-level evaluation
+        # never truncates unique sources when a single long document contributes many top chunks.
         k = self.manifest["rrf_k"]
-        fusion = {i: sum(1 / (k + r[i]) for r in (dr, br) if i in r) for i in dr.keys() | br.keys()}
-        hr = ranks(fusion)
-        results = {
-            i: {
+        max_pool = max(len(dense), len(bm25), 1)
+        pool = limit
+        while True:
+            dr_pool = ranks(dense, pool)
+            br_pool = ranks(bm25, pool)
+            fusion = {
+                i: sum(1 / (k + r[i]) for r in (dr_pool, br_pool) if i in r)
+                for i in dr_pool.keys() | br_pool.keys()
+            }
+            hr = ranks(fusion)
+            if (
+                min_unique_sources is None
+                or len({self.sources[i] for i in hr}) >= min_unique_sources
+                or pool >= max_pool
+            ):
+                break
+            pool = min(pool * 2, max_pool)
+
+        dr_out = ranks(dense) if min_unique_sources is not None else dr_pool
+        br_out = ranks(bm25) if min_unique_sources is not None else br_pool
+
+        def _entry(i):
+            return {
                 "chunk_id": i,
                 "source_id": self.sources[i],
-                "dense_rank": dr.get(i),
-                "bm25_rank": br.get(i),
-                "hybrid_rank": hr[i],
-                "rrf_score": fusion[i],
-                "dense_score": dense[i] if i in dr else None,
-                "bm25_score": bm25[i] if i in br else None,
+                "dense_rank": dr_out.get(i),
+                "bm25_rank": br_out.get(i),
+                "hybrid_rank": hr.get(i),
+                "rrf_score": fusion.get(i),
+                "dense_score": dense[i] if i in dr_out else None,
+                "bm25_score": bm25[i] if i in br_out else None,
             }
-            for i in hr
-        }
+
         return {
-            mode: [results[i] for i in rank] for mode, rank in zip(MODES, (dr, br, hr), strict=True)
+            "dense": [_entry(i) for i in dr_out],
+            "bm25": [_entry(i) for i in br_out],
+            "hybrid": [_entry(i) for i in hr],
         }
 
 
@@ -123,6 +192,7 @@ def search(
             query,
             {k: v for k, v in filters.items() if v is not None},
             engine.manifest["candidate_top_k"] if candidate_top_k is None else candidate_top_k,
+            mode=mode,
         )
         selected = ranked[mode][:top_k]
         for hit in selected:

@@ -51,16 +51,66 @@ class EvalSetContract(ContractBase):
         return qs
 
 
+def _validate_export_target(
+    path,
+    *,
+    project_root=None,
+    overwrite=False,
+    protected_paths=(),
+):
+    root = (project_root or find_project_root()).resolve()
+    raw = Path(path).expanduser()
+    kind = "results" if raw.resolve().is_relative_to(root / "docs/results") else "report"
+    resolved = assert_writable_artifact_path(raw, kind=kind, project_root=root)
+    if (
+        resolved.is_relative_to(root)
+        and kind == "report"
+        and not resolved.is_relative_to(root / "var/reports")
+    ):
+        raise PermissionError("reports must reside in docs/results or var/reports")
+    if resolved.suffix not in {".json", ".md"}:
+        raise ValueError("report must use .json or .md")
+    for protected in protected_paths:
+        if protected is not None and resolved == Path(protected).expanduser().resolve():
+            raise ValueError("export path cannot overwrite input eval_set or database")
+    if resolved.exists() and not overwrite:
+        raise FileExistsError(f"export target already exists (use overwrite=True): {resolved}")
+    return resolved
+
+
 def run_eval(
-    db_path, eval_set, index_dir=None, *, top_k=5, project_root=None, embedder=None, export=None
+    db_path,
+    eval_set,
+    index_dir=None,
+    *,
+    top_k=5,
+    project_root=None,
+    embedder=None,
+    export=None,
+    overwrite=False,
 ):
     if top_k < 1:
         raise ValueError("top_k must be positive")
+    eval_set_path = None
     if isinstance(eval_set, (str, Path)):
-        eval_set = yaml.safe_load(Path(eval_set).read_text("utf-8"))
+        eval_set_path = Path(eval_set)
+        eval_set = yaml.safe_load(eval_set_path.read_text("utf-8"))
     spec = EvalSetContract.model_validate(eval_set)
-    with sqlite_session(db_path) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    export_target = (
+        _validate_export_target(
+            export,
+            project_root=project_root,
+            overwrite=overwrite,
+            protected_paths=(db_path, eval_set_path),
+        )
+        if export is not None
+        else None
+    )
+
+    # Perform all inference and scoring under a read-only SQLite snapshot so concurrent
+    # writers (ingest/review) are never blocked while the embedding model runs.
+    with sqlite_session(db_path, readonly=True) as conn:
+        conn.execute("BEGIN")
         engine = Retriever(conn, index_dir, project_root, embedder, formal_only=True)
         m = engine.manifest
         missing = {i for q in spec.questions for i in q.gold_source_ids} - set(m["source_ids"])
@@ -71,7 +121,13 @@ def run_eval(
             filters = q.model_dump(
                 include={"material_class", "source_kind", "origin_type"}, exclude_none=True
             )
-            ranked = engine.ranked(q.query, filters, max(m["candidate_top_k"], top_k * 6))
+            ranked = engine.ranked(
+                q.query,
+                filters,
+                m["candidate_top_k"],
+                mode="all",
+                min_unique_sources=top_k,
+            )
             count = len(q.gold_source_ids)
             item = {
                 "question_id": q.question_id,
@@ -92,40 +148,42 @@ def run_eval(
                     "recall_at_k": len(hits) / count,
                 }
             details.append(item)
-        scores = {
-            mode + "_recall_at_k": sum(q[mode]["recall_at_k"] for q in details) / len(details)
-            for mode in MODES
-        }
-        config = {
-            k: m[k]
-            for k in (
-                "generation_id",
-                "corpus_sha256",
-                "dense_backend",
-                "embedding_model",
-                "embedding_revision",
-                "tokenizer_backend",
-                "tokenizer_version",
-                "rrf_k",
-                "candidate_top_k",
-            )
-        }
-        config["evaluation_candidate_top_k"] = max(m["candidate_top_k"], top_k * 6)
-        run = dict(
-            run_id=uuid4().hex,
-            eval_set_version=spec.eval_set_version,
-            question_count=len(details),
-            top_k=top_k,
-            **scores,
+
+    scores = {
+        mode + "_recall_at_k": sum(q[mode]["recall_at_k"] for q in details) / len(details)
+        for mode in MODES
+    }
+    config = {
+        k: m[k]
+        for k in (
+            "generation_id",
+            "corpus_sha256",
+            "dense_backend",
+            "embedding_model",
+            "embedding_revision",
+            "tokenizer_backend",
+            "tokenizer_version",
+            "rrf_k",
+            "candidate_top_k",
         )
+    }
+    run = dict(
+        run_id=uuid4().hex,
+        eval_set_version=spec.eval_set_version,
+        question_count=len(details),
+        top_k=top_k,
+        **scores,
+    )
+    with sqlite_session(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """INSERT INTO eval_runs(run_id,eval_set_version,question_count,top_k,dense_recall_at_k,bm25_recall_at_k,hybrid_recall_at_k,config_json,per_question_json)
                      VALUES(:run_id,:eval_set_version,:question_count,:top_k,:dense_recall_at_k,:bm25_recall_at_k,:hybrid_recall_at_k,:config,:details)""",
             {**run, "config": json.dumps(config), "details": json.dumps(details)},
         )
     report = {**run, **config, "per_question": details}
-    if export is not None:
-        export_eval_report(report, export, project_root=project_root)
+    if export_target is not None:
+        export_eval_report(report, export_target, project_root=project_root, overwrite=overwrite)
     return report
 
 
@@ -151,18 +209,9 @@ def _recall(value):
     return value
 
 
-def export_eval_report(run, path, *, project_root=None):
+def export_eval_report(run, path, *, project_root=None, overwrite=False):
     """Export only identifiers and numeric metrics; never query, notes, or retrieved text."""
-    root = (project_root or find_project_root()).resolve()
-    path = Path(path)
-    kind = "results" if path.resolve().is_relative_to(root / "docs/results") else "report"
-    path = assert_writable_artifact_path(path, kind=kind, project_root=root)
-    if (
-        path.is_relative_to(root)
-        and kind == "report"
-        and not path.is_relative_to(root / "var/reports")
-    ):
-        raise PermissionError("reports must reside in docs/results or var/reports")
+    path = _validate_export_target(path, project_root=project_root, overwrite=overwrite)
     summary = {k: run[k] for k in ("run_id", "eval_set_version", "generation_id", "corpus_sha256")}
     summary["top_k"] = int(run["top_k"])
     for mode in MODES:

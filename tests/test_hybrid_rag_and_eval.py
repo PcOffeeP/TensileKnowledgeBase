@@ -37,7 +37,8 @@ import tensile_kb.cli
 
 def test_terms():
     assert tokenize(
-        "按GB/T 228.1测定 GB/T228.1 aniso2 ASTM D3039/D3039M ISO 527-2 PEEK-CF20 Rp0.2 2D-DIC 10.1016/j.addma.2024.104001. 拉伸"
+        "按GB/T 228.1测定 GB/T228.1 aniso2 ASTM D3039/D3039M ISO 527-2 PEEK-CF20 Rp0.2 2D-DIC "
+        "(10.1016/j.addma.2024.104001) 10.1016/S0142-1123(96)00090-5. 拉伸"
     ) == [
         "按",
         "gb/t-228.1",
@@ -52,6 +53,7 @@ def test_terms():
         "rp0.2",
         "2d-dic",
         "10.1016/j.addma.2024.104001",
+        "10.1016/s0142-1123(96)00090-5",
         "拉",
         "伸",
         "拉伸",
@@ -100,14 +102,23 @@ def test_generation(corpus, monkeypatch):
     assert set(idx.iterdir()) == before
     assert get_index_status(db, idx)["generation_id"] == m["generation_id"]
     for term in ["ASTM D3039/D3039M", "PEEK-CF20", "10.1234/cf"]:
-        rows = search(db, term, idx, mode="bm25", top_k=20)
-        assert [r["chunk_id"] for r in rows] == [f"c0-{i}" for i in range(5)]
-        assert rows[0]["rrf_score"] == 2 / 61
-        assert (rows[0]["title"], rows[0]["page_no"], rows[0]["section_path"]) == (
+        bm25_rows = search(db, term, idx, mode="bm25", top_k=20)
+        assert [r["chunk_id"] for r in bm25_rows] == [f"c0-{i}" for i in range(5)]
+        assert bm25_rows[0]["bm25_rank"] == 1 and bm25_rows[0]["dense_rank"] is None
+        hybrid_rows = search(db, term, idx, mode="hybrid", top_k=20)
+        assert hybrid_rows[0]["rrf_score"] == 2 / 61
+        assert (hybrid_rows[0]["title"], hybrid_rows[0]["page_no"], hybrid_rows[0]["section_path"]) == (
             "paper",
             2,
             "methods",
         )
+    # BM25-only search MUST NOT initialize or invoke the dense scorer (works even without chromadb/model).
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "tensile_kb.retrieval.search.scorer",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("dense scorer called")),
+        )
+        assert search(db, "PEEK-CF20", idx, mode="bm25")[0]["chunk_id"] == "c0-0"
     for mode in ["bm25", "dense", "hybrid"]:
         rows = search(
             db,
@@ -121,13 +132,16 @@ def test_generation(corpus, monkeypatch):
         assert rows and all(r["material_class"] == "metal" for r in rows)
         assert not search(db, "steel", idx, mode=mode, source_kind="standard_summary")
         assert not search(db, "steel", idx, mode=mode, origin_type="parsed_text")
+    # Mutating chunk content without updating content_sha256 MUST still trigger staleness!
     with sqlite_session(db) as conn:
-        conn.execute("UPDATE knowledge_sources SET review_status='rejected'")
+        conn.execute("UPDATE retrieval_chunks SET content='ceramic' WHERE chunk_id='c1-0'")
     assert get_index_status(db, idx)["is_stale"]
     with pytest.raises(ValueError, match="stale"):
-        search(db, "load", idx)
+        search(db, "steel", idx, mode="bm25")
     with pytest.raises(ValueError, match="stale"):
         run_eval(db, questions(), idx)
+    with sqlite_session(db) as conn:
+        conn.execute("UPDATE knowledge_sources SET review_status='rejected'")
     with pytest.raises(ValueError, match="empty"):
         build_index(db, idx, dense_backend="local_hash")
 
@@ -184,11 +198,21 @@ def test_eval(corpus, tmp_path, monkeypatch):
     out = tmp_path / "docs/results/run.json"
     export_eval_report(report, out, project_root=tmp_path)
     assert json.loads(out.read_text())["per_question"][0]["theoretical_max_recall"] == 5 / 6
+    # Overwriting an existing report without explicit overwrite=True must fail closed.
+    with pytest.raises(FileExistsError):
+        export_eval_report(report, out, project_root=tmp_path)
     # Reject a malformed stored metric instead of publishing arbitrary prose.
     unsafe = {**report, "hybrid_recall_at_k": "/home/private/file"}
     with pytest.raises(ValueError):
-        export_eval_report(unsafe, out, project_root=tmp_path)
+        export_eval_report(unsafe, out, project_root=tmp_path, overwrite=True)
     assert "private" not in out.read_text()
+    # Exporting to the same file as --eval-set must fail before running or modifying input.
+    eval_file = tmp_path / "var/reports/eval_in.json"
+    eval_file.parent.mkdir(parents=True, exist_ok=True)
+    eval_file.write_text(json.dumps(questions()), encoding="utf-8")
+    with pytest.raises(ValueError, match="overwrite input"):
+        run_eval(db, eval_file, idx, export=eval_file, overwrite=True, project_root=tmp_path)
+    assert "questions" in json.loads(eval_file.read_text())
     md = tmp_path / "var/reports/summary.md"
     export_eval_report(report, md, project_root=tmp_path)
     assert "5/6" in md.read_text() and "theoretical_max_recall" in md.read_text()
@@ -272,6 +296,41 @@ def test_fail_closed_generation_and_tokenizer(corpus, monkeypatch, tmp_path):
         )
     build_index(punc_db, punc_idx, dense_backend="local_hash")
     assert search(punc_db, "steel", punc_idx, mode="bm25") == []
+
+
+def test_eval_expands_past_long_single_source_chunks(tmp_path):
+    """A single long paper with 31 matching chunks must not starve Top-5 unique sources."""
+    db, idx = tmp_path / "long.db", tmp_path / "long_idx"
+    init_database(db)
+    with sqlite_session(db) as conn:
+        for i in range(5):
+            conn.execute(
+                "INSERT INTO knowledge_sources(source_id,source_kind,title,doi,review_status,reviewer,reviewed_at) "
+                "VALUES (?,'oa_paper','paper',?,'human_approved','r','2026-01-01')",
+                (f"s{i}", f"10.2000/{i}"),
+            )
+            content = "tensile peek modulus" if i == 0 else "tensile peek"
+            for j in range(31 if i == 0 else 1):
+                conn.execute(
+                    "INSERT INTO retrieval_chunks(chunk_id,source_id,chunk_index,origin_type,content,content_sha256,chunker_version) "
+                    "VALUES (?,?,?,'manual_summary',?,?,'1')",
+                    (f"c{i}-{j:02d}", f"s{i}", j, content, hashlib.sha256(content.encode()).hexdigest()),
+                )
+    build_index(db, idx, dense_backend="local_hash", candidate_top_k=30)
+    spec = {
+        "eval_set_version": "long-v1",
+        "questions": [
+            {
+                "question_id": "long-q1",
+                "query": "tensile peek modulus",
+                "gold_source_ids": [f"s{i}" for i in range(5)],
+            }
+        ],
+    }
+    report = run_eval(db, spec, idx, top_k=5)
+    for mode in ("dense", "bm25", "hybrid"):
+        assert report[mode + "_recall_at_k"] == 1.0
+        assert set(report["per_question"][0][mode]["retrieved_source_ids"]) == {f"s{i}" for i in range(5)}
 
 
 @pytest.mark.rag

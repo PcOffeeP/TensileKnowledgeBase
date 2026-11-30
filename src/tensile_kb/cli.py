@@ -304,11 +304,21 @@ def cmd_eval_run(
     index_dir: Path | None = None,
     top_k: int = 5,
     export: Path | None = None,
+    overwrite: bool = False,
     db: DbOption = None,
     as_json: JsonOption = False,
 ):
     """Measure source-level Recall@K on the formal corpus and optionally export a report."""
-    _report(run_eval, as_json, _target(db), eval_set, index_dir, top_k=top_k, export=export)
+    _report(
+        run_eval,
+        as_json,
+        _target(db),
+        eval_set,
+        index_dir,
+        top_k=top_k,
+        export=export,
+        overwrite=overwrite,
+    )
 
 
 @eval_app.command("show")

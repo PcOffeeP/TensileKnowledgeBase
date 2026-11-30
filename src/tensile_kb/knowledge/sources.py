@@ -123,7 +123,7 @@ def fetch_formal_retrieval_chunks(conn, *, metadata_only=False):
 
 def fetch_retrieval_chunks(conn, *, include_draft, metadata_only=False):
     columns = (
-        "c.chunk_id, c.content_sha256, c.source_id, s.source_kind, c.origin_type, c.material_class, c.chunker_version"
+        "c.chunk_id, c.content, c.content_sha256, c.source_id, s.source_kind, c.origin_type, c.material_class, c.chunker_version"
         if metadata_only
         else "c.*, s.source_kind, s.title, s.standard_code, s.standard_version, s.doi, s.year"
     )

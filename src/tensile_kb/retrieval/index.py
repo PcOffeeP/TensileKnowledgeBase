@@ -47,7 +47,13 @@ def corpus(conn, scope, *, metadata_only=False):
 
 
 def fingerprint(rows):
-    tuples = sorted(tuple(r[k] for k in HASH_FIELDS) for r in rows)
+    tuples = sorted(
+        (
+            *(r[k] for k in HASH_FIELDS),
+            hashlib.sha256(r["content"].encode("utf-8")).hexdigest(),
+        )
+        for r in rows
+    )
     return hashlib.sha256(json.dumps(tuples, separators=(",", ":")).encode()).hexdigest()
 
 

@@ -4,7 +4,7 @@ import re
 
 _CJK = r"[\u3400-\u9fff]+"
 _TERMS = re.compile(
-    r"(?P<doi>10\.\d{4,9}/[^\s,;)\]，。；\u3400-\u9fff]+)|"
+    r"(?P<doi>10\.\d{4,9}/(?:[^\s,;()\]，。；\u3400-\u9fff]|\([^\s()，。；\u3400-\u9fff]+\))+)|"
     r"(?<![a-z0-9])(?P<prefix>gb/t|iso|astm)\s*(?P<number>[a-z]?\d+(?:[./-][a-z0-9]+)*)|"
     rf"(?P<cjk>{_CJK})|[a-z0-9]+(?:[-/.][a-z0-9]+)*",
     re.IGNORECASE,
@@ -35,6 +35,8 @@ def tokenize(text, tokenizer_backend="builtin"):
             else:
                 tokens.extend(span)
                 tokens.extend(span[i : i + 2] for i in range(len(span) - 1))
+        elif m["doi"]:
+            tokens.append(m["doi"].rstrip(".,;:]"))
         else:
             tokens.append(m[0].rstrip(".,;):]"))
     return tokens
