@@ -43,7 +43,8 @@ TensileKnowledgeBase/
 │       │   └── 0001_initial_core.sql  # SQLite 唯一事实主库基线 DDL（含复合外键、CHECK 与部分唯一索引）
 │       └── connection.py          # 数据库连接、顺序迁移、校验和与迁移前备份
 ├── scripts/
-│   ├── sync_and_clean.sh          # 主线同步与已合并干净 worktree 清理
+│   ├── sync_and_clean.sh          # 主线同步与已合并干净 worktree 清理（自动识别并放行 0 行空壳自检 DB）
+│   ├── verify_worktree.sh         # worktree 零残留 PR 准入检查（使用临时库，不污染 var/）
 │   └── compare_docling_pymupdf.py # 可选 Docling vs PyMuPDF 局部对照脚本（仅写 var/reports/）
 ├── tests/
 │   ├── test_bootstrap_and_contracts.py

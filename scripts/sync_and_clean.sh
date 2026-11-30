@@ -70,6 +70,71 @@ is_ephemeral_cache_path() {
   esac
 }
 
+# 检查 worktree 内 var/ 是否仅包含 0 业务行的空壳自检数据库（由裸跑 tkb init-db 残留）：
+# - 若 var/ 为软链接、含子目录、含其他文件（索引/报告/备忘等）、含非空 WAL 或任意业务表 >= 1 行，
+#   或数据库无法以只读模式正常解析，一律保守返回 1（视为受保护本地数据，拒绝删除）。
+is_empty_ephemeral_var_dir() {
+  local wt="$1"
+  local var_dir="${wt}/var"
+  if ! command -v python3 >/dev/null 2>&1; then
+    return 1
+  fi
+  python3 - "$var_dir" <<'PY'
+import os
+import sqlite3
+import sys
+from pathlib import Path
+from urllib.parse import quote
+
+var_dir = Path(sys.argv[1])
+if var_dir.is_symlink() or not var_dir.is_dir():
+    sys.exit(1)
+
+entries = [p for p in var_dir.iterdir() if p.name != ".DS_Store"]
+if not entries:
+    sys.exit(0)
+
+allowed = {"tensile_kb.db", "tensile_kb.db-wal", "tensile_kb.db-shm"}
+for entry in entries:
+    if entry.is_symlink() or not entry.is_file() or entry.name not in allowed:
+        sys.exit(1)
+
+db_path = var_dir / "tensile_kb.db"
+if not db_path.is_file():
+    sys.exit(1)
+
+wal_path = var_dir / "tensile_kb.db-wal"
+if wal_path.exists() and wal_path.stat().st_size > 0:
+    sys.exit(1)
+
+try:
+    uri = f"file:{quote(os.path.abspath(db_path), safe='/:')}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        ]
+        if "schema_migrations" not in tables:
+            sys.exit(1)
+        business_tables = [t for t in tables if t != "schema_migrations"]
+        if not business_tables:
+            sys.exit(1)
+        for tbl in business_tables:
+            quoted = '"' + tbl.replace('"', '""') + '"'
+            if conn.execute(f"SELECT 1 FROM {quoted} LIMIT 1").fetchone() is not None:
+                sys.exit(1)
+    finally:
+        conn.close()
+except Exception:
+    sys.exit(1)
+
+sys.exit(0)
+PY
+}
+
 PROTECTED_IGNORED=()
 check_protected_ignored() {
   local wt="$1"
@@ -83,9 +148,13 @@ check_protected_ignored() {
   local raw_entry=""
   while IFS= read -r -d '' raw_entry; do
     [ -z "$raw_entry" ] && continue
-    if ! is_ephemeral_cache_path "$raw_entry"; then
-      PROTECTED_IGNORED+=("$raw_entry")
+    if is_ephemeral_cache_path "$raw_entry"; then
+      continue
     fi
+    if [ "$raw_entry" = "var/" ] && is_empty_ephemeral_var_dir "$wt"; then
+      continue
+    fi
+    PROTECTED_IGNORED+=("$raw_entry")
   done < "$tmp_list"
   rm -f "$tmp_list"
   if [ "${#PROTECTED_IGNORED[@]}" -gt 0 ]; then

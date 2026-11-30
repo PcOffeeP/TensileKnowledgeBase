@@ -377,3 +377,81 @@ def test_sync_and_clean_ignores_ambiguous_origin_main_tag(tmp_path: Path) -> Non
     assert wt_dir.exists()
     assert "work/demo" in _run(["git", "branch", "--list", "work/demo"], cwd=main_dir).stdout
 
+
+def test_sync_and_clean_removes_merged_worktree_with_empty_init_db(tmp_path: Path) -> None:
+    from tensile_kb.db.connection import init_database
+
+    origin_dir, main_dir = _setup_temp_repo(tmp_path)
+    wt_dir = tmp_path / "wt-empty-db"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_dir), "-b", "work/empty-db", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_dir / "note.txt").write_text("ok\n", encoding="utf-8")
+    _run(["git", "add", "note.txt"], cwd=wt_dir)
+    _run(["git", "commit", "-m", "chore: empty db demo"], cwd=wt_dir)
+    _run(["git", "push", "-u", "origin", "work/empty-db"], cwd=wt_dir)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/empty-db")
+
+    # 模拟在 worktree 内裸跑 tkb init-db 生成的 0 业务行空壳数据库
+    init_database(wt_dir / "var" / "tensile_kb.db")
+    res = _run(["bash", "scripts/sync_and_clean.sh"], cwd=main_dir)
+    assert res.returncode == 0
+    assert not wt_dir.exists()
+    assert _run(["git", "branch", "--list", "work/empty-db"], cwd=main_dir).stdout.strip() == ""
+
+
+def test_sync_and_clean_skips_merged_worktree_with_nonempty_db_or_extra_var_files(
+    tmp_path: Path,
+) -> None:
+    from tensile_kb.db.connection import init_database, sqlite_session
+
+    origin_dir, main_dir = _setup_temp_repo(tmp_path)
+
+    # Case 1: 含真实业务数据行的 SQLite 数据库必须跳过保护
+    wt_data = tmp_path / "wt-real-data"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_data), "-b", "work/real-data", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_data / "a.txt").write_text("a\n", encoding="utf-8")
+    _run(["git", "add", "a.txt"], cwd=wt_data)
+    _run(["git", "commit", "-m", "chore: data"], cwd=wt_data)
+    _run(["git", "push", "-u", "origin", "work/real-data"], cwd=wt_data)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/real-data")
+    db_data = wt_data / "var" / "tensile_kb.db"
+    init_database(db_data)
+    with sqlite_session(db_data) as conn:
+        conn.execute(
+            "INSERT INTO datasets(dataset_id,name,data_modality,origin) "
+            "VALUES ('d1','demo','video_only','real_experiment')"
+        )
+
+    # Case 2: 空库旁存在其他本地文件（如 var/PROJECT_STATE.md）必须跳过保护
+    wt_extra = tmp_path / "wt-extra-var"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_extra), "-b", "work/extra-var", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_extra / "b.txt").write_text("b\n", encoding="utf-8")
+    _run(["git", "add", "b.txt"], cwd=wt_extra)
+    _run(["git", "commit", "-m", "chore: extra"], cwd=wt_extra)
+    _run(["git", "push", "-u", "origin", "work/extra-var"], cwd=wt_extra)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/extra-var")
+    init_database(wt_extra / "var" / "tensile_kb.db")
+    (wt_extra / "var" / "PROJECT_STATE.md").write_text("keep\n", encoding="utf-8")
+
+    res = _run(["bash", "scripts/sync_and_clean.sh"], cwd=main_dir)
+    assert res.returncode == 0
+    assert wt_data.exists() and db_data.is_file()
+    assert wt_extra.exists() and (wt_extra / "var" / "PROJECT_STATE.md").is_file()
+
+
+def test_verify_worktree_script_syntax() -> None:
+    script = REPO_ROOT / "scripts" / "verify_worktree.sh"
+    assert script.is_file()
+    res = _run(["bash", "-n", str(script)], cwd=REPO_ROOT)
+    assert res.returncode == 0
+    content = script.read_text(encoding="utf-8")
+    assert "TKB_DB_PATH=" in content and "mktemp -d" in content
+
