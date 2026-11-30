@@ -23,13 +23,14 @@ TensileKnowledgeBase/
 │   ├── DESIGN.md                  # 初步整体架构设计方案与表结构契约
 │   └── TODO.md                    # 阶段任务台账
 ├── src/tensile_kb/
-│   ├── cli.py                     # `tkb` 命令行入口 (init-db / doctor / schema-info / audit / ingest / review)
+│   ├── cli.py                     # `tkb` 命令行入口 (init-db / doctor / schema-info / audit / ingest / review / index / search / eval)
 │   ├── audit.py                   # 只读全库不变量与 docs/results 合规审计器
 │   ├── review.py                  # 只读复核队列查询（隔离合成样本）与人工裁决追加写入
 │   ├── config.py                  # 配置、外部只读源与产物写路径白名单守卫
 │   ├── datasets/                  # 声明式标量/曲线数据集配置契约与 CSV/XLSX 只读读取器
 │   ├── curves/                    # 曲线通道单位归一化、原子落盘与描述性特征提取引擎
 │   ├── knowledge/                 # 标准摘要与 OA 论文许可门禁导入、章节/三线表切块器（惰性加载 PyMuPDF）
+│   ├── retrieval/                 # 术语保护 BM25 + Chroma/BGE-M3 双路检索、RRF 融合、原子 generation 索引与源级 Recall@5 评测
 │   ├── ingest/
 │   │   ├── visual_csv.py          # 28 列真实/合成视觉 CSV 只读导入与 6 类自动提醒生成
 │   │   ├── scalar_table.py        # 工艺-标量性能表隔离导入器（仅写 scalar_benchmarks）
@@ -50,6 +51,7 @@ TensileKnowledgeBase/
 │   ├── test_visual_ingest_and_review.py
 │   ├── test_curves_and_scalar.py
 │   ├── test_sources_and_chunking.py
+│   ├── test_hybrid_rag_and_eval.py
 │   └── test_pr_workflow.py
 └── var/                           # 运行时主库 (tensile_kb.db) 与可重建索引目录（已被 Git 忽略）
 ```
@@ -79,7 +81,7 @@ uv run tkb doctor
 uv run tkb audit --strict
 ```
 
-*(注：`tkb ingest standards` 默认按 `data/standards/standards_seed.yaml` 执行全量对账而非增量追加；若使用独立人工转正清单，请始终显式传 `--file <清单.yaml>`。具备许可的 OA 论文清单参考 `config/datasets/oa_papers_manifest.example.yaml`，装好 `--extra rag` 后运行 `uv run tkb ingest papers --manifest <清单.yaml>` 即可完成正文与三线表切片入库。)*
+*(注：`tkb ingest standards` 默认按 `data/standards/standards_seed.yaml` 执行全量对账而非增量追加；若使用独立人工转正清单，请始终显式传 `--file <清单.yaml>`。具备许可的 OA 论文清单参考 `config/datasets/oa_papers_manifest.example.yaml`，装好 `--extra rag` 后运行 `uv run tkb ingest papers --manifest <清单.yaml>` 即可完成正文与三线表切片入库；随后可通过 `tkb index build`、`tkb search`、`tkb eval run --eval-set data/eval/eval_set.example.yaml` 与 `tkb eval show` 完成混合检索与源文档级 `Recall@5` 评测。)*
 
 ### 3. 运行离线契约、迁移与审计测试
 

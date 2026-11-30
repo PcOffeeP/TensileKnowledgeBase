@@ -73,36 +73,39 @@
 
 ### PR-4（TKB-02a）— 标准摘要转正入库与 OA 论文解析切块
 
-**状态：** 进行中（分支 `work/tkb-02a-sources-and-chunking`）
+**状态：** 已合并代码基线（2026-11-30，PR #5 已合并至 `main`；9 条标准人工转正与 40+ 篇 OA 文献入库待数据就绪）
 
 #### 目标
 完成标准摘要合规导入（硬锁 `fulltext_allowed=0`）、OA 论文许可清单门禁及 `PyMuPDF` 正文/三线表切块器，并为后续 9 条标准人工转正与 40+ 篇 OA 论文真实验收提供完整链路。
 
 #### 关键改动
-- [x] 实现 `knowledge/sources.py` 与 `OAPaperEntryContract`/`OAPaperManifestContract`（标准硬锁 `fulltext_allowed=0`、OA 许可与便携相对路径门禁、`oa_papers_extra_dirs` 多目录只读查找、事务内核对与 KG 引用保护、正式语料零 draft/rejected 隔离）。
-- [x] 实现 `knowledge/chunking.py`（纯 Python 章节/窗口切块与惰性加载 `PyMuPDF` 解析分离，支持线条与 `booktabs` 细矩形三线表提取，保留表题、表头单位、表注与页码）及可选局部对照脚本 `scripts/compare_docling_pymupdf.py`。
-- [x] 接入 `tkb ingest standards` / `tkb ingest papers` CLI，补充 `audit.py` 的 `zero_rejected_source_chunks` 审计项与 `config/datasets/oa_papers_manifest.example.yaml` 模板，补齐 `core-dev` 与 `@pytest.mark.rag`（PyMuPDF 真实两页 PDF）回归测试。
+- [x] 实现 `knowledge/sources.py` 与 `OAPaperEntryContract`/`OAPaperManifestContract`（标准硬锁 `fulltext_allowed=0`、无许可零文件 I/O、OA 许可与便携相对路径门禁、`oa_papers_extra_dirs` 多目录只读查找、事务内核对与 KG 引用保护、正式语料入口 `fetch_formal_retrieval_chunks` 与审计隔离）。
+- [x] 实现 `knowledge/chunking.py`（纯 Python 章节/窗口切块与惰性加载 `PyMuPDF` 解析分离，支持双栏阅读顺序、线条与 `booktabs` 细矩形及 4+ 线表格、多行表题/表注与折行单元格合并）及可选局部对照脚本 `scripts/compare_docling_pymupdf.py`。
+- [x] 接入 `tkb ingest standards` / `tkb ingest papers` CLI，补充 `audit.py` 的 `zero_rejected_source_chunks` / `zero_unapproved_source_chunks` 审计项与 `config/datasets/oa_papers_manifest.example.yaml` 模板，补齐 `core-dev` 与 `@pytest.mark.rag`（PyMuPDF 真实合成 PDF）回归测试。
 - [ ] 人工核对 `data/standards/standards_seed.yaml` 版本/年份并填写 `reviewer`/`reviewed_at` 转正；归集 40+ 篇 OA 论文 PDF（支持 `oa_papers_extra_dirs` 只读挂载）并登记 DOI/许可清单后执行真实验收与三线表人工抽检。
 
 #### 完成标准
-- [x] 离线单测与合成两页 PDF（含三线表）验证全绿：正式语料零 draft/rejected、无许可文件禁生全文块、KG 引用防降级/防替换、`tkb audit --strict` 全绿。
+- [x] 离线单测与合成两页 PDF（含复杂三线表与双栏）验证全绿：正式语料零 draft/rejected、无许可零文件读取、KG 引用防降级/防替换、`tkb audit --strict` 全绿。
 - [ ] 9 条标准人工转正与 40+ 篇真实 OA 文献清单就绪后完成真实语料入库与三线表抽检。
 
 ---
 
 ### PR-5（TKB-02b）— Chroma + BM25 RRF 双路混合检索与 Recall@5 评测
 
-**状态：** 待处理
+**状态：** 进行中（分支 `work/tkb-02b-hybrid-rag-eval`）
 
 #### 目标
 构建 `Chroma (BGE-M3) + BM25` 双路混合检索原型，并在 15~30 道人工核验问题集上产出可精确复算的源文档级 `Recall@5`。
 
-#### 下一步
-- [ ] 实现术语保护分词器、generation manifest 原子切换索引与 `tkb search`。
-- [ ] 在 `data/eval/` 建立 15~30 道黄金评测题与出处清单，运行 `dense / bm25 / hybrid` 对照评测并归档至 `eval_runs` 与 `docs/results/`。
+#### 关键改动
+- [x] 实现术语保护分词器（`retrieval/tokenizer.py`，完整保护 `GB/T 228.1`、`ASTM D3039/D3039M`、`ISO 527-2`、`PEEK-CF20`、`Rp0.2`、`2D-DIC` 与 DOI，支持惰性 `jieba` 与内置离线分词）。
+- [x] 实现不可变 generation 索引与原子 `current.json` 指针切换（`retrieval/index.py`、`retrieval/dense.py`：支持 `chroma_bge_m3` 仅存向量与元数据，以及零外部依赖 `local_hash` 离线后端；查询/评测强制核验 SQLite 语料指纹防陈旧）。
+- [x] 实现双路检索与 RRF (`k=60`) 融合及确定性 `chunk_id` 决胜（`retrieval/search.py`）、源文档级 `Recall@5` 评测器与 `eval_runs` 落库及 `docs/results/` 合规导出（`retrieval/eval.py`、`data/eval/eval_set.example.yaml`），接入 `tkb index build|status`、`tkb search`、`tkb eval run|show`。
+- [ ] 待真实 9 条转正标准 + 40+ 篇 OA 文献入库及 15~30 道人工黄金评测题就绪后，运行真实 BGE-M3 对照评测并归档至 `docs/results/`。
 
 #### 完成标准
-- [ ] 离线单测用轻量 mock 向量全绿；真实 40+ OA 语料输出逐题可复算分子/分母的三路 `Recall@5` 报告。
+- [x] 离线单测用轻量 `local_hash` 向量与 mock Chroma 适配器全绿，验证源级去重、`gold>5` 理论上限披露、失效题/草稿索引拦阻、陈旧索引拦阻与导出审计全绿。
+- [ ] 真实 40+ OA 语料输出逐题可复算分子/分母的三路 `Recall@5` 报告。
 
 ---
 

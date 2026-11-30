@@ -116,18 +116,28 @@ def _paper(entry, eligible, protected, roots):
     return source, chunks
 
 
-def fetch_formal_retrieval_chunks(conn):
+def fetch_formal_retrieval_chunks(conn, *, metadata_only=False):
     """Canonical formal-corpus query: strictly human_approved sources and copyright-compliant chunks."""
+    return fetch_retrieval_chunks(conn, include_draft=False, metadata_only=metadata_only)
+
+
+def fetch_retrieval_chunks(conn, *, include_draft, metadata_only=False):
+    columns = (
+        "c.chunk_id, c.content_sha256, c.source_id, s.source_kind, c.origin_type, c.material_class, c.chunker_version"
+        if metadata_only
+        else "c.*, s.source_kind, s.title, s.standard_code, s.standard_version, s.doi, s.year"
+    )
     return conn.execute(
-        """
-        SELECT c.*, s.source_kind, s.title, s.standard_code, s.standard_version, s.doi, s.year
+        f"""
+        SELECT {columns}
         FROM retrieval_chunks c
         JOIN knowledge_sources s ON s.source_id = c.source_id
-        WHERE s.review_status = 'human_approved'
+        WHERE (s.review_status = 'human_approved' OR (? AND s.review_status = 'draft_unverified'))
           AND NOT (s.source_kind = 'standard_summary' AND (s.fulltext_allowed != 0 OR c.origin_type != 'manual_summary'))
           AND NOT (s.fulltext_allowed = 0 AND c.origin_type != 'manual_summary')
         ORDER BY c.source_id, c.chunk_index
-        """
+        """,
+        (include_draft,),
     ).fetchall()
 
 
