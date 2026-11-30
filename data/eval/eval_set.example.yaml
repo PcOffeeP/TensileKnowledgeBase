@@ -1,0 +1,12 @@
+# Example template: review the gold sources before running a formal evaluation.
+eval_set_version: example-v1
+questions:
+  - question_id: metal-room-temperature
+    query: 哪些标准涉及金属材料室温拉伸试验及 Rp0.2 测定？
+    gold_source_ids: [std_gbt_228_1_2021, std_iso_6892_1_2019]
+  - question_id: moulded-plastics
+    query: ISO 527-2 对模塑和挤塑塑料拉伸试样的适用范围是什么？
+    gold_source_ids: [std_iso_527_2_2012]
+  - question_id: laminate-tension
+    query: ASTM D3039/D3039M 是否适用于聚合物基复合材料层合板的拉伸测试？
+    gold_source_ids: [std_astm_d3039]

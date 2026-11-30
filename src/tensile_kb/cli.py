@@ -28,6 +28,9 @@ from tensile_kb.ingest.curves import import_curves
 from tensile_kb.ingest.scalar_table import import_scalar_table
 from tensile_kb.ingest.visual_csv import import_visual_csv
 from tensile_kb.knowledge.sources import ingest_papers, ingest_standards
+from tensile_kb.retrieval.eval import run_eval, show_eval_run
+from tensile_kb.retrieval.index import build_index, get_index_status
+from tensile_kb.retrieval.search import search
 from tensile_kb.review import list_review_records, record_human_verdict, show_review_record
 
 app = typer.Typer(
@@ -223,6 +226,105 @@ def _report(fn, as_json, *args, **kwargs):
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps(result, ensure_ascii=False, indent=None if as_json else 2))
+
+
+index_app = typer.Typer(no_args_is_help=True)
+eval_app = typer.Typer(no_args_is_help=True)
+app.add_typer(index_app, name="index")
+app.add_typer(eval_app, name="eval")
+
+
+@index_app.command("build")
+def cmd_index_build(
+    index_dir: Path | None = None,
+    include_draft: bool = False,
+    dense_backend: str = "chroma_bge_m3",
+    tokenizer_backend: str = "builtin",
+    embedding_model: str = "BAAI/bge-m3",
+    embedding_revision: str | None = None,
+    rrf_k: int = 60,
+    candidate_top_k: int = 30,
+    db: DbOption = None,
+    as_json: JsonOption = False,
+):
+    """Build and activate a generation; use --dense-backend local_hash for offline previews."""
+    _report(
+        build_index,
+        as_json,
+        _target(db),
+        index_dir,
+        include_draft=include_draft,
+        dense_backend=dense_backend,
+        tokenizer_backend=tokenizer_backend,
+        embedding_model=embedding_model,
+        embedding_revision=embedding_revision,
+        rrf_k=rrf_k,
+        candidate_top_k=candidate_top_k,
+    )
+
+
+@index_app.command("status")
+def cmd_index_status(
+    index_dir: Path | None = None, db: DbOption = None, as_json: JsonOption = False
+):
+    """Compare the active manifest with the live SQLite corpus."""
+    _report(get_index_status, as_json, _target(db), index_dir)
+
+
+@app.command("search")
+def cmd_search(
+    query: str,
+    index_dir: Path | None = None,
+    mode: str = "hybrid",
+    top_k: int = 5,
+    material_class: str | None = None,
+    source_kind: str | None = None,
+    origin_type: str | None = None,
+    db: DbOption = None,
+    as_json: JsonOption = False,
+):
+    """Retrieve chunks with provenance using hybrid, dense, or bm25 ranking."""
+    _report(
+        search,
+        as_json,
+        _target(db),
+        query,
+        index_dir,
+        mode=mode,
+        top_k=top_k,
+        material_class=material_class,
+        source_kind=source_kind,
+        origin_type=origin_type,
+    )
+
+
+@eval_app.command("run")
+def cmd_eval_run(
+    eval_set: Annotated[Path, typer.Option()],
+    index_dir: Path | None = None,
+    top_k: int = 5,
+    export: Path | None = None,
+    overwrite: bool = False,
+    db: DbOption = None,
+    as_json: JsonOption = False,
+):
+    """Measure source-level Recall@K on the formal corpus and optionally export a report."""
+    _report(
+        run_eval,
+        as_json,
+        _target(db),
+        eval_set,
+        index_dir,
+        top_k=top_k,
+        export=export,
+        overwrite=overwrite,
+    )
+
+
+@eval_app.command("show")
+def cmd_eval_show(run_id: str | None = None, db: DbOption = None, as_json: JsonOption = False):
+    """Read a persisted evaluation (latest by default)."""
+    _report(show_eval_run, as_json, _target(db), run_id)
 
 
 @ingest_app.command("standards")
