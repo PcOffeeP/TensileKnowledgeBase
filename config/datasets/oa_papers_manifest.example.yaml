@@ -1,0 +1,15 @@
+# Complete OA snapshot, not a patch: omitted unreferenced papers are removed.
+papers:
+  - source_id: example_paper
+    title: Example tensile study
+    doi: "10.0000/example"
+    year: 2024
+    material_class: "高分子"
+    review_status: draft_unverified
+    # Approval requires reviewer and reviewed_at (quoted timestamp).
+    fulltext_allowed: false
+    manual_summary: Example human-written summary.
+    # For licensed full text, set fulltext_allowed: true and supply:
+    # license_note: CC-BY-4.0
+    # local_rel_path: papers/example.pdf
+    # expected_sha256: "<optional lowercase SHA-256>"

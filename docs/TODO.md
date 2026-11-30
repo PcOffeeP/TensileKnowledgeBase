@@ -54,36 +54,39 @@
 
 ### PR-3（TKB-01c）— 标量表隔离导入与公开实测曲线特征引擎
 
-**状态：** 进行中（分支 `work/tkb-01c-curves-and-scalar`）
+**状态：** 已合并代码基线（2026-11-29，PR #4 已合并至 `main`；真实 Zenodo 原始文件下载入库待数据就绪）
 
 #### 目标
 完成 188 组工艺标量表隔离导入能力，以及公开 PEEK / PEEK-CF 实测曲线的声明式导入、规范化通道原子落盘、可复算特征提取与金属/陶瓷规则框架。
 
 #### 关键改动
 - [x] 实现声明式数据集配置契约（`src/tensile_kb/datasets/`）及 4 份模板 YAML（含金属 `GB/T 228.1` 与陶瓷 `ASTM C1273` 的 `rule_framework_pending_data` 规则框架、Zenodo `16815549` 与 `15462543` 示例映射）。
-- [x] 实现 `ingest/scalar_table.py`（CSV/XLSX 只读解析、保留 `raw_row_json`、严格隔离至 `scalar_benchmarks`）与 `curves/{channels,extract}.py` + `ingest/curves.py`（单位归一化、原子落盘与 SHA-256、限定峰前应变窗口 OLS 斜率、峰值应力、离散载荷突降、3 类曲线 `auto_flag` 及失败清理）。
+- [x] 实现 `ingest/scalar_table.py`（CSV/XLSX 只读解析、保留 `raw_row_json`、严格隔离至 `scalar_benchmarks`）与 `curves/{channels,extract}.py` + `ingest/curves.py`（单位归一化、原子落盘与 SHA-256、限定峰前应变窗口 OLS 斜率、峰值应力、离散载荷突降、3 类曲线 `auto_flag` 及受保护曲线防篡改守卫）。
 - [x] 接入 `tkb ingest scalar` / `tkb ingest curves` CLI，按惰性导入严格隔离可选依赖，补齐 `core-dev` 与 `curves-dev` 双层回归测试。
 - [ ] 待下载 Zenodo `15462543`、FRADDCO `18496443 / 18496444 / 18496449` 实测曲线与 `16815549` 标量表至 `data/raw/` 后，核对原始表头并执行真实数据验收导入。
 
 #### 完成标准
-- [x] 合成夹具在 `core-dev`（无 numpy/openpyxl）与 `curves-dev` 双环境下全绿；`crosshead`/`load_only`/标量零串表/人工裁决保留/回滚零孤立文件验证通过。
+- [x] 合成夹具在 `core-dev`（无 numpy/openpyxl）与 `curves-dev` 双环境下全绿；`crosshead`/`load_only`/标量零串表/人工裁决与 KG 引用保护/回滚零孤立文件验证通过。
 - [ ] 真实 Zenodo 188 组标量与 30~50 条 PEEK/PEEK-CF 实测曲线下载就绪后完成真实验收导入。
 
 ---
 
 ### PR-4（TKB-02a）— 标准摘要转正入库与 OA 论文解析切块
 
-**状态：** 待处理
+**状态：** 进行中（分支 `work/tkb-02a-sources-and-chunking`）
 
 #### 目标
-完成 9 条标准摘要人工核对转正与 40+ 篇合法 OA 论文正文/三线表解析入库。
+完成标准摘要合规导入（硬锁 `fulltext_allowed=0`）、OA 论文许可清单门禁及 `PyMuPDF` 正文/三线表切块器，并为后续 9 条标准人工转正与 40+ 篇 OA 论文真实验收提供完整链路。
 
-#### 下一步
-- [ ] 人工核对 `data/standards/standards_seed.yaml` 版本/年份并填写 `reviewer`/`reviewed_at` 转正；归集 40+ 篇 OA 论文 PDF（支持 `oa_papers_extra_dirs` 只读挂载）并登记 DOI/许可清单。
-- [ ] 实现标准导入器（硬锁 `fulltext_allowed=0`）与 `PyMuPDF` 正文/三线表切块器（保留表题/表头单位/表注/页码，附可选 `Docling` 局部对照）。
+#### 关键改动
+- [x] 实现 `knowledge/sources.py` 与 `OAPaperEntryContract`/`OAPaperManifestContract`（标准硬锁 `fulltext_allowed=0`、OA 许可与便携相对路径门禁、`oa_papers_extra_dirs` 多目录只读查找、事务内核对与 KG 引用保护、正式语料零 draft/rejected 隔离）。
+- [x] 实现 `knowledge/chunking.py`（纯 Python 章节/窗口切块与惰性加载 `PyMuPDF` 解析分离，支持线条与 `booktabs` 细矩形三线表提取，保留表题、表头单位、表注与页码）及可选局部对照脚本 `scripts/compare_docling_pymupdf.py`。
+- [x] 接入 `tkb ingest standards` / `tkb ingest papers` CLI，补充 `audit.py` 的 `zero_rejected_source_chunks` 审计项与 `config/datasets/oa_papers_manifest.example.yaml` 模板，补齐 `core-dev` 与 `@pytest.mark.rag`（PyMuPDF 真实两页 PDF）回归测试。
+- [ ] 人工核对 `data/standards/standards_seed.yaml` 版本/年份并填写 `reviewer`/`reviewed_at` 转正；归集 40+ 篇 OA 论文 PDF（支持 `oa_papers_extra_dirs` 只读挂载）并登记 DOI/许可清单后执行真实验收与三线表人工抽检。
 
 #### 完成标准
-- [ ] 正式语料零 draft/rejected；无许可文件禁生全文块；三线表完成人工抽检。
+- [x] 离线单测与合成两页 PDF（含三线表）验证全绿：正式语料零 draft/rejected、无许可文件禁生全文块、KG 引用防降级/防替换、`tkb audit --strict` 全绿。
+- [ ] 9 条标准人工转正与 40+ 篇真实 OA 文献清单就绪后完成真实语料入库与三线表抽检。
 
 ---
 
