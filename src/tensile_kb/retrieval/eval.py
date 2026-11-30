@@ -205,7 +205,13 @@ def run_eval(
         )
     report = {**run, **config, "per_question": details}
     if export_target is not None:
-        export_eval_report(report, export_target, project_root=project_root, overwrite=overwrite)
+        export_eval_report(
+            report,
+            export,
+            project_root=project_root,
+            overwrite=overwrite,
+            protected_paths=(db_path, eval_set_path),
+        )
     return report
 
 
@@ -231,9 +237,11 @@ def _recall(value):
     return value
 
 
-def export_eval_report(run, path, *, project_root=None, overwrite=False):
+def export_eval_report(run, path, *, project_root=None, overwrite=False, protected_paths=()):
     """Export only identifiers and numeric metrics; never query, notes, or retrieved text."""
-    path = _validate_export_target(path, project_root=project_root, overwrite=overwrite)
+    path = _validate_export_target(
+        path, project_root=project_root, overwrite=overwrite, protected_paths=protected_paths
+    )
     summary = {k: run[k] for k in ("run_id", "eval_set_version", "generation_id", "corpus_sha256")}
     summary["top_k"] = int(run["top_k"])
     for mode in MODES:

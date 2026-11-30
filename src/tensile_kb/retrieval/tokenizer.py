@@ -4,7 +4,7 @@ import re
 
 _CJK = r"[\u3400-\u9fff]+"
 _TERMS = re.compile(
-    r"(?:https?://(?:dx\.)?doi\.org/)?(?P<doi>10\.\d{4,9}/(?:[^\s,;()\]，。；\u3400-\u9fff]|\([^\s()，。；\u3400-\u9fff]+\))+)|"
+    r"(?:https?://(?:dx\.)?doi\.org/)?(?P<doi>10\.\d{4,9}/(?:[^\s,;()\]?#，。；\u3400-\u9fff]|\([^\s()?#，。；\u3400-\u9fff]+\))+)|"
     r"(?<![a-z0-9])(?P<prefix>gb/t|iso|astm)\s*(?P<number>[a-z]?\d+(?:[./-][a-z0-9]+)*)|"
     rf"(?P<cjk>{_CJK})|[a-z0-9]+(?:[-/.][a-z0-9]+)*",
     re.IGNORECASE,

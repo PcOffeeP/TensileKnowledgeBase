@@ -105,6 +105,23 @@ def build_index(
     if min(rrf_k, candidate_top_k) < 1:
         raise ValueError("ranking parameters must be positive")
     base = location(index_dir, project_root)
+    db_resolved = Path(db_path).expanduser().resolve()
+    if db_resolved.is_relative_to(base):
+        raise ValueError("database path cannot reside inside index_dir")
+    pointer = base / "current.json"
+    if pointer.exists():
+        if pointer.is_dir():
+            raise IsADirectoryError(f"index pointer is a directory: {pointer}")
+        if db_resolved.exists() and pointer.samefile(db_resolved):
+            raise ValueError("index pointer cannot overwrite database")
+        try:
+            existing_ptr = json.loads(pointer.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError("existing current.json is not a valid index pointer") from exc
+        if not isinstance(existing_ptr, dict) or not isinstance(
+            existing_ptr.get("generation_id"), str
+        ):
+            raise ValueError("existing current.json is not a valid index pointer")
     scope = "draft_preview" if include_draft else "formal"
     with sqlite_session(db_path, readonly=True) as conn:
         rows = corpus(conn, scope)

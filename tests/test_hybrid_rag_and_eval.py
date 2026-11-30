@@ -349,7 +349,7 @@ def test_doi_url_cross_match_and_search_provenance_scope(tmp_path):
             "INSERT INTO knowledge_sources(source_id,source_kind,title,doi,review_status,reviewer,reviewed_at) "
             "VALUES ('d1','oa_paper','PEEK study','10.1016/j.addma.2024.104001','human_approved','r','2026-01-01')"
         )
-        text = "Reference: https://doi.org/10.1016/j.addma.2024.104001"
+        text = "Reference: https://doi.org/10.1016/j.addma.2024.104001?utm_source=test#sec1"
         conn.execute(
             "INSERT INTO retrieval_chunks(chunk_id,source_id,chunk_index,origin_type,content,content_sha256,chunker_version) "
             "VALUES ('dc1','d1',0,'manual_summary',?,?,'1')",
@@ -361,6 +361,16 @@ def test_doi_url_cross_match_and_search_provenance_scope(tmp_path):
     assert hits[0]["chunk_id"] == "dc1"
     assert hits[0]["review_status"] == "human_approved"
     assert hits[0]["corpus_scope"] == "formal"
+    # Building an index whose directory contains the database (e.g. --db var/indexes/current.json)
+    # must fail closed without touching the database.
+    bad_idx = tmp_path / "var/indexes"
+    bad_idx.mkdir(parents=True, exist_ok=True)
+    bad_db = bad_idx / "current.json"
+    bad_db.write_bytes(db.read_bytes())
+    with pytest.raises(ValueError, match="index_dir"):
+        build_index(bad_db, bad_idx, dense_backend="local_hash", project_root=tmp_path)
+    with sqlite_session(bad_db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM retrieval_chunks").fetchone()[0] == 1
 
 
 @pytest.mark.rag
