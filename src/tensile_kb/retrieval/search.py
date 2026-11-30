@@ -24,6 +24,7 @@ FIELDS = [
     "origin_type",
     "material_class",
     "fulltext_allowed",
+    "review_status",
     "content",
 ]
 
@@ -198,9 +199,10 @@ def search(
         for hit in selected:
             row = conn.execute(
                 """SELECT c.*, s.source_kind, s.title, s.standard_code,
-                                 s.standard_version, s.doi, s.year FROM retrieval_chunks c
+                                 s.standard_version, s.doi, s.year, s.review_status FROM retrieval_chunks c
                                  JOIN knowledge_sources s USING(source_id) WHERE chunk_id=?""",
                 (hit["chunk_id"],),
             ).fetchone()
             hit.update({k: row[k] for k in FIELDS})
+            hit["corpus_scope"] = engine.manifest["corpus_scope"]
         return selected

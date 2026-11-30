@@ -16,7 +16,6 @@ from tensile_kb.db.connection import sqlite_session
 from tensile_kb.domain.enums import ChunkOriginType, KnowledgeSourceKind
 from tensile_kb.domain.models import ContractBase
 
-from .index import atomic_json
 from .search import MODES, Retriever
 
 Nonempty = Annotated[str, Field(min_length=1)]
@@ -68,14 +67,37 @@ def _validate_export_target(
         and not resolved.is_relative_to(root / "var/reports")
     ):
         raise PermissionError("reports must reside in docs/results or var/reports")
+    if resolved.is_dir():
+        raise IsADirectoryError(f"export target is a directory: {resolved}")
     if resolved.suffix not in {".json", ".md"}:
         raise ValueError("report must use .json or .md")
     for protected in protected_paths:
-        if protected is not None and resolved == Path(protected).expanduser().resolve():
+        if protected is None:
+            continue
+        p_resolved = Path(protected).expanduser().resolve()
+        same = resolved == p_resolved or (
+            resolved.exists() and p_resolved.exists() and resolved.samefile(p_resolved)
+        )
+        if same:
             raise ValueError("export path cannot overwrite input eval_set or database")
     if resolved.exists() and not overwrite:
         raise FileExistsError(f"export target already exists (use overwrite=True): {resolved}")
     return resolved
+
+
+def _write_report_file(path: Path, text: str, *, overwrite: bool) -> None:
+    tmp = None
+    try:
+        with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(text)
+        if overwrite:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def run_eval(
@@ -236,7 +258,7 @@ def export_eval_report(run, path, *, project_root=None, overwrite=False):
         raise ValueError("report identifiers must be publication safe")
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.suffix == ".json":
-        atomic_json(path, summary)
+        _write_report_file(path, json.dumps(summary, ensure_ascii=False, indent=2), overwrite=overwrite)
     elif path.suffix == ".md":
         lines = [f"- {k}: {v}" for k, v in summary.items() if k != "per_question"]
         lines.extend(
@@ -253,15 +275,7 @@ def export_eval_report(run, path, *, project_root=None, overwrite=False):
                 + " | ".join([q["question_id"], *fractions, str(q["theoretical_max_recall"])])
                 + " |"
             )
-        tmp = None
-        try:
-            with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as stream:
-                tmp = Path(stream.name)
-                stream.write("\n".join(lines) + "\n")
-            os.replace(tmp, path)
-        finally:
-            if tmp is not None:
-                tmp.unlink(missing_ok=True)
+        _write_report_file(path, "\n".join(lines) + "\n", overwrite=overwrite)
     else:
         raise ValueError("report must use .json or .md")
     return path

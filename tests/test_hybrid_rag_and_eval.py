@@ -38,7 +38,7 @@ import tensile_kb.cli
 def test_terms():
     assert tokenize(
         "按GB/T 228.1测定 GB/T228.1 aniso2 ASTM D3039/D3039M ISO 527-2 PEEK-CF20 Rp0.2 2D-DIC "
-        "(10.1016/j.addma.2024.104001) 10.1016/S0142-1123(96)00090-5. 拉伸"
+        "(10.1016/j.addma.2024.104001) https://doi.org/10.1016/S0142-1123(96)00090-5. 拉伸"
     ) == [
         "按",
         "gb/t-228.1",
@@ -206,12 +206,20 @@ def test_eval(corpus, tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         export_eval_report(unsafe, out, project_root=tmp_path, overwrite=True)
     assert "private" not in out.read_text()
-    # Exporting to the same file as --eval-set must fail before running or modifying input.
+    # Exporting to the same file as --eval-set (including hardlink/case alias) must fail closed.
     eval_file = tmp_path / "var/reports/eval_in.json"
     eval_file.parent.mkdir(parents=True, exist_ok=True)
     eval_file.write_text(json.dumps(questions()), encoding="utf-8")
     with pytest.raises(ValueError, match="overwrite input"):
         run_eval(db, eval_file, idx, export=eval_file, overwrite=True, project_root=tmp_path)
+    alias_file = tmp_path / "var/reports/eval_in_alias.json"
+    alias_file.hardlink_to(eval_file)
+    with pytest.raises(ValueError, match="overwrite input"):
+        run_eval(db, eval_file, idx, export=alias_file, overwrite=True, project_root=tmp_path)
+    dir_target = tmp_path / "var/reports/dir_target.json"
+    dir_target.mkdir()
+    with pytest.raises(IsADirectoryError):
+        export_eval_report(report, dir_target, project_root=tmp_path)
     assert "questions" in json.loads(eval_file.read_text())
     md = tmp_path / "var/reports/summary.md"
     export_eval_report(report, md, project_root=tmp_path)
@@ -331,6 +339,28 @@ def test_eval_expands_past_long_single_source_chunks(tmp_path):
     for mode in ("dense", "bm25", "hybrid"):
         assert report[mode + "_recall_at_k"] == 1.0
         assert set(report["per_question"][0][mode]["retrieved_source_ids"]) == {f"s{i}" for i in range(5)}
+
+
+def test_doi_url_cross_match_and_search_provenance_scope(tmp_path):
+    db, idx = tmp_path / "doi.db", tmp_path / "doi_idx"
+    init_database(db)
+    with sqlite_session(db) as conn:
+        conn.execute(
+            "INSERT INTO knowledge_sources(source_id,source_kind,title,doi,review_status,reviewer,reviewed_at) "
+            "VALUES ('d1','oa_paper','PEEK study','10.1016/j.addma.2024.104001','human_approved','r','2026-01-01')"
+        )
+        text = "Reference: https://doi.org/10.1016/j.addma.2024.104001"
+        conn.execute(
+            "INSERT INTO retrieval_chunks(chunk_id,source_id,chunk_index,origin_type,content,content_sha256,chunker_version) "
+            "VALUES ('dc1','d1',0,'manual_summary',?,?,'1')",
+            (text, hashlib.sha256(text.encode()).hexdigest()),
+        )
+    build_index(db, idx, dense_backend="local_hash")
+    hits = search(db, "10.1016/j.addma.2024.104001", idx, mode="bm25")
+    assert len(hits) == 1
+    assert hits[0]["chunk_id"] == "dc1"
+    assert hits[0]["review_status"] == "human_approved"
+    assert hits[0]["corpus_scope"] == "formal"
 
 
 @pytest.mark.rag
