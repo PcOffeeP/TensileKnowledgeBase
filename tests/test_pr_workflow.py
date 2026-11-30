@@ -377,3 +377,180 @@ def test_sync_and_clean_ignores_ambiguous_origin_main_tag(tmp_path: Path) -> Non
     assert wt_dir.exists()
     assert "work/demo" in _run(["git", "branch", "--list", "work/demo"], cwd=main_dir).stdout
 
+
+def test_sync_and_clean_removes_merged_worktree_with_empty_init_db(tmp_path: Path) -> None:
+    from tensile_kb.db.connection import init_database
+
+    origin_dir, main_dir = _setup_temp_repo(tmp_path)
+    wt_dir = tmp_path / "wt-empty-db"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_dir), "-b", "work/empty-db", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_dir / "note.txt").write_text("ok\n", encoding="utf-8")
+    _run(["git", "add", "note.txt"], cwd=wt_dir)
+    _run(["git", "commit", "-m", "chore: empty db demo"], cwd=wt_dir)
+    _run(["git", "push", "-u", "origin", "work/empty-db"], cwd=wt_dir)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/empty-db")
+
+    # 模拟在 worktree 内裸跑 tkb init-db 生成的 0 业务行空壳数据库
+    init_database(wt_dir / "var" / "tensile_kb.db")
+    res = _run(["bash", "scripts/sync_and_clean.sh"], cwd=main_dir)
+    assert res.returncode == 0
+    assert not wt_dir.exists()
+    assert _run(["git", "branch", "--list", "work/empty-db"], cwd=main_dir).stdout.strip() == ""
+
+
+def test_sync_and_clean_skips_merged_worktree_with_nonempty_db_or_extra_var_files(
+    tmp_path: Path,
+) -> None:
+    from tensile_kb.db.connection import init_database, sqlite_session
+
+    origin_dir, main_dir = _setup_temp_repo(tmp_path)
+
+    # Case 1: 含真实业务数据行的 SQLite 数据库必须跳过保护
+    wt_data = tmp_path / "wt-real-data"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_data), "-b", "work/real-data", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_data / "a.txt").write_text("a\n", encoding="utf-8")
+    _run(["git", "add", "a.txt"], cwd=wt_data)
+    _run(["git", "commit", "-m", "chore: data"], cwd=wt_data)
+    _run(["git", "push", "-u", "origin", "work/real-data"], cwd=wt_data)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/real-data")
+    db_data = wt_data / "var" / "tensile_kb.db"
+    init_database(db_data)
+    with sqlite_session(db_data) as conn:
+        conn.execute(
+            "INSERT INTO datasets(dataset_id,name,data_modality,origin) "
+            "VALUES ('d1','demo','video_only','real_experiment')"
+        )
+
+    # Case 2: 空库旁存在其他本地文件（如 var/PROJECT_STATE.md）必须跳过保护
+    wt_extra = tmp_path / "wt-extra-var"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_extra), "-b", "work/extra-var", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_extra / "b.txt").write_text("b\n", encoding="utf-8")
+    _run(["git", "add", "b.txt"], cwd=wt_extra)
+    _run(["git", "commit", "-m", "chore: extra"], cwd=wt_extra)
+    _run(["git", "push", "-u", "origin", "work/extra-var"], cwd=wt_extra)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/extra-var")
+    init_database(wt_extra / "var" / "tensile_kb.db")
+    (wt_extra / "var" / "PROJECT_STATE.md").write_text("keep\n", encoding="utf-8")
+
+    # Case 3: 名为 .DS_Store 的子目录（非普通文件）必须跳过保护，防止误删其中文件
+    wt_ds_dir = tmp_path / "wt-ds-dir"
+    _run(
+        ["git", "worktree", "add", "--no-track", str(wt_ds_dir), "-b", "work/ds-dir", "origin/main"],
+        cwd=main_dir,
+    )
+    (wt_ds_dir / "c.txt").write_text("c\n", encoding="utf-8")
+    _run(["git", "add", "c.txt"], cwd=wt_ds_dir)
+    _run(["git", "commit", "-m", "chore: ds dir"], cwd=wt_ds_dir)
+    _run(["git", "push", "-u", "origin", "work/ds-dir"], cwd=wt_ds_dir)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/ds-dir")
+    init_database(wt_ds_dir / "var" / "tensile_kb.db")
+    ds_payload = wt_ds_dir / "var" / ".DS_Store" / "results.csv"
+    ds_payload.parent.mkdir(parents=True)
+    ds_payload.write_text("a,b\n1,2\n", encoding="utf-8")
+
+    # Case 4: 名为 sqlite3_backup 的自定义非空表不得被 LIKE 通配符跳过
+    wt_sqlite3_tbl = tmp_path / "wt-sqlite3-tbl"
+    _run(
+        [
+            "git",
+            "worktree",
+            "add",
+            "--no-track",
+            str(wt_sqlite3_tbl),
+            "-b",
+            "work/sqlite3-tbl",
+            "origin/main",
+        ],
+        cwd=main_dir,
+    )
+    (wt_sqlite3_tbl / "d.txt").write_text("d\n", encoding="utf-8")
+    _run(["git", "add", "d.txt"], cwd=wt_sqlite3_tbl)
+    _run(["git", "commit", "-m", "chore: sqlite3 tbl"], cwd=wt_sqlite3_tbl)
+    _run(["git", "push", "-u", "origin", "work/sqlite3-tbl"], cwd=wt_sqlite3_tbl)
+    _merge_branch_via_merge_commit(origin_dir, tmp_path, "work/sqlite3-tbl")
+    db_sqlite3 = wt_sqlite3_tbl / "var" / "tensile_kb.db"
+    init_database(db_sqlite3)
+    with sqlite_session(db_sqlite3) as conn:
+        conn.execute("CREATE TABLE sqlite3_backup(id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO sqlite3_backup(id) VALUES (1)")
+
+    res = _run(["bash", "scripts/sync_and_clean.sh"], cwd=main_dir)
+    assert res.returncode == 0
+    assert wt_data.exists() and db_data.is_file()
+    assert wt_extra.exists() and (wt_extra / "var" / "PROJECT_STATE.md").is_file()
+    assert wt_ds_dir.exists() and ds_payload.is_file()
+    assert wt_sqlite3_tbl.exists() and db_sqlite3.is_file()
+
+
+def test_verify_worktree_script_behavior_and_cleanup(tmp_path: Path) -> None:
+    script = REPO_ROOT / "scripts" / "verify_worktree.sh"
+    assert script.is_file()
+    assert _run(["bash", "-n", str(script)], cwd=REPO_ROOT).returncode == 0
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    log_file = tmp_path / "calls.log"
+    stub_uv = stub_bin / "uv"
+    stub_uv.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s|%s\\n" "${{TKB_DB_PATH:-}}" "$*" >> "{log_file}"\n'
+        'if [ -n "${TKB_DB_PATH:-}" ]; then touch "$TKB_DB_PATH"; fi\n'
+        'if [ "${STUB_FAIL_ON:-}" = "$*" ]; then exit 1; fi\n',
+        encoding="utf-8",
+    )
+    stub_uv.chmod(0o755)
+    env = {"PATH": f"{stub_bin}:{os.environ['PATH']}"}
+
+    # 1) 成功路径：三条 tkb 命令共享同一个临时 TKB_DB_PATH，且退出后临时目录已清理
+    ok_res = _run(["bash", str(script)], cwd=REPO_ROOT, env=env)
+    assert ok_res.returncode == 0, ok_res.stderr
+    lines = [ln.split("|", 1) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+    tkb_paths = [p for p, cmd in lines if "tkb " in cmd]
+    assert len(tkb_paths) == 3 and len(set(tkb_paths)) == 1 and tkb_paths[0]
+    assert not Path(tkb_paths[0]).parent.exists()
+
+    # 2) 失败路径：中途命令失败时 trap 同样清理临时目录
+    log_file.unlink()
+    fail_res = _run(
+        ["bash", str(script)],
+        cwd=REPO_ROOT,
+        env={**env, "STUB_FAIL_ON": "run tkb doctor"},
+        check=False,
+    )
+    assert fail_res.returncode != 0
+    fail_lines = [ln.split("|", 1) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+    fail_paths = [p for p, cmd in fail_lines if "tkb " in cmd]
+    assert fail_paths and not Path(fail_paths[0]).parent.exists()
+
+
+def test_pr_template_check_accepts_verify_worktree_script() -> None:
+    body = """## 一句话总结
+
+使用零残留校验脚本并通过门禁。
+
+## 提交步骤清单
+
+- [x] Step 1: `abc1234` 改动
+
+## 准入检查实测结果
+
+- `bash scripts/verify_worktree.sh`：全部通过
+
+## 重点审查与风险提示
+
+- **涉及范围**：scripts/
+- **需要重点核对的点**：临时库清理
+- **已知边界 / 待后续跟进**：无
+"""
+    res = _run_pr_template_script(body)
+    assert res.returncode == 0, res.stdout + res.stderr
+
