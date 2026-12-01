@@ -25,7 +25,7 @@ def test_cli_import_does_not_probe_heavy_packages():
 import sys
 class Guard:
     def find_spec(self, name, *args):
-        if name in {'chromadb','sentence_transformers','jieba','rank_bm25','numpy'}:
+        if name in {'chromadb','sentence_transformers','jieba','rank_bm25','numpy','neo4j'}:
             raise AssertionError(name)
 sys.meta_path.insert(0, Guard())
 import tensile_kb.cli
