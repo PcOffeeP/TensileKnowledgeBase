@@ -1,6 +1,7 @@
 import json
 import re
 import sys
+import threading
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
@@ -13,10 +14,12 @@ from typer.testing import CliRunner
 
 from tensile_kb.cli import app
 from tensile_kb.db.connection import sqlite_session
+from tensile_kb.domain.enums import HumanVerdict
 from tensile_kb.kg.neo4j_sync import sync_neo4j
 from tensile_kb.kg.schema import KGSnapshotContract
 from tensile_kb.kg.store import expand_kg, fetch_approved_kg_snapshot, import_kg_snapshot
 from tensile_kb.knowledge.sources import ingest_standards
+from tensile_kb.review import record_human_verdict
 
 SEED = Path("data/kg/kg_seed.example.yaml")
 STANDARDS = Path("data/standards/standards_seed.yaml")
@@ -225,34 +228,60 @@ def test_grounding_and_rollback(graph, reason):
 
 
 class FakeDriver:
-    """Interpret the small managed Cypher subset; keep actual UID nodes and directed edges."""
+    """Interpret the small managed Cypher subset; keep actual UID nodes, edges, and sync epochs."""
 
-    def __init__(self):
+    def __init__(self, *, before_write=None):
         self.nodes = {}
         self.edges = set()
         self.constraints = set()
+        self.sync_states = {}
         self.in_tx = False
+        self.before_write = before_write
 
     def session(self, *, database):
         return nullcontext(self)
 
     def execute_write(self, callback, *args):
+        if self.before_write is not None:
+            self.before_write(self, *args)
+        saved = (deepcopy(self.nodes), self.edges.copy(), deepcopy(self.sync_states))
         self.in_tx = True
         try:
             return callback(self, *args)
+        except Exception:
+            self.nodes, self.edges, self.sync_states = saved
+            raise
         finally:
             self.in_tx = False
 
     def run(self, statement, **params):
         q = " ".join(statement.split())
         count = 0
+        single_row = None
         if not self.in_tx:
-            m = re.fullmatch(
-                r"CREATE CONSTRAINT (\w+) IF NOT EXISTS FOR \(n:(TKB\w+)\) REQUIRE n.uid IS UNIQUE",
-                q,
+            if q.startswith("CREATE CONSTRAINT "):
+                m = re.fullmatch(
+                    r"CREATE CONSTRAINT (\w+) IF NOT EXISTS FOR \(n:(TKB\w+)\) REQUIRE n.uid IS UNIQUE",
+                    q,
+                )
+                assert m, q
+                self.constraints.add(m[2])
+            elif q == "MATCH (s:TKBSyncState {uid: $state_uid}) RETURN s.epoch AS epoch":
+                assert "TKBSyncState" in self.constraints
+                state = self.sync_states.get(params["state_uid"])
+                single_row = None if state is None else {"epoch": state["epoch"]}
+            else:
+                raise AssertionError(q)
+        elif "MERGE (s:TKBSyncState" in q:
+            assert "TKBSyncState" in self.constraints
+            uid = params["state_uid"]
+            state = self.sync_states.setdefault(
+                uid, {"tkb_namespace": params["namespace"], "epoch": 0, "snapshot_sha256": None}
             )
-            assert m, q
-            self.constraints.add(m[2])
+            if state["epoch"] == params["expected_epoch"]:
+                state["epoch"] = params["expected_epoch"] + 1
+                state["snapshot_sha256"] = params["snapshot_sha256"]
+                single_row = {"new_epoch": state["epoch"]}
         elif "SET n = row" in q:
             label = re.search(r"MERGE \(n:(\w+) \{uid: row.uid\}", q)[1]
             assert label in self.constraints
@@ -290,7 +319,8 @@ class FakeDriver:
                         e for e in self.edges if e[2] == key or ("TKBAssertion", e[0]) == key
                     }
         return SimpleNamespace(
-            consume=lambda: SimpleNamespace(counters=SimpleNamespace(nodes_deleted=count))
+            consume=lambda: SimpleNamespace(counters=SimpleNamespace(nodes_deleted=count)),
+            single=lambda: single_row,
         )
 
 
@@ -312,11 +342,18 @@ def test_sync_lifecycle(graph):
     assert not any(sync()["pruned_counts"].values())
     assert before == (driver.nodes, driver.edges)
     # Mutate both targets; keep the old targets alive via b so prune cannot mask stale edges.
+    e8_quote = next(
+        s["scope_summary"]
+        for s in yaml.safe_load(STANDARDS.read_text())["standards"]
+        if s["source_id"] == "std_astm_e8_e8m"
+    )
     a.update(
         subject_id=b["subject_id"],
         predicate=b["predicate"],
         object_id=b["object_id"],
         source_id="std_astm_e8_e8m",
+        evidence_locator="scope_summary",
+        evidence_quote=e8_quote,
     )
     save()
     sync()
@@ -376,10 +413,16 @@ def test_driver_failure_and_dry_run(graph, monkeypatch):
         sync_neo4j(db, driver=Unreachable())
 
 
-@pytest.mark.parametrize("origin", ["real_experiment", "public_dataset"])
-def test_observation_and_literature(graph, origin):
+@pytest.mark.parametrize("origin,verdict", [
+    ("real_experiment", HumanVerdict.VALID),
+    ("real_experiment", HumanVerdict.INVALID),
+    ("public_dataset", HumanVerdict.INCONCLUSIVE),
+])
+def test_observation_and_literature(graph, origin, verdict):
     db, doc, save = graph
     modality = "video_only" if origin == "real_experiment" else "public_curve_only"
+    obs, claim = doc["assertions"][:2]
+    paper_text = f"Section 3.2: {claim['evidence_quote']} (verified OA paper excerpt)."
     with sqlite_session(db) as c:
         c.execute(
             "INSERT INTO datasets(dataset_id,name,data_modality,origin) VALUES(?,?,?,?)",
@@ -393,13 +436,15 @@ def test_observation_and_literature(graph, origin):
             (modality, origin, "unknown" if origin == "public_dataset" else "none"),
         )
         c.execute(
+            "INSERT INTO validity_reviews(review_id,record_id,entry_kind,flag_code,rule_version,rationale) VALUES('auto::1','r','auto_flag','grip_region_failure','v1','auto flag only')"
+        )
+        c.execute(
             "INSERT INTO knowledge_sources(source_id,source_kind,title,doi,review_status,reviewer,reviewed_at) VALUES('paper','oa_paper','fixture','10.1234/fixture','human_approved','fixture','2025-01-01')"
         )
         c.execute(
-            "INSERT INTO retrieval_chunks(chunk_id,source_id,chunk_index,origin_type,content,content_sha256,chunker_version) VALUES('chunk','paper',0,'manual_summary','fixture',?,'test')",
-            ("0" * 64,),
+            "INSERT INTO retrieval_chunks(chunk_id,source_id,chunk_index,origin_type,content,content_sha256,chunker_version) VALUES('chunk','paper',0,'manual_summary',?,?,'test')",
+            (paper_text, "0" * 64),
         )
-    obs, claim = doc["assertions"][:2]
     doc["assertions"] = [obs, claim]
     obs.update(
         assertion_kind="experimental_observation",
@@ -414,11 +459,38 @@ def test_observation_and_literature(graph, origin):
         source_id="paper",
         qualifiers={"chunk_id": "chunk"},
     )
+    # Unreviewed experiment record (auto_flag only, no human_verdict) must be rejected on import.
+    with pytest.raises(ValueError, match="lacks human review"):
+        save()
+    # Even if inserted directly into SQLite without human review, both projections hide it.
+    obs_draft = deepcopy(obs)
+    obs_draft["review_status"] = "draft_unverified"
+    doc["assertions"] = [obs_draft]
+    save()
+    with sqlite_session(db) as c:
+        c.execute(
+            "UPDATE kg_assertions SET review_status='human_approved', reviewer='direct' WHERE assertion_id=?",
+            (obs["assertion_id"],),
+        )
+    assert expand_kg(db, obs["object_id"])["assertions"] == []
+    assert sync_neo4j(db, dry_run=True)["expected_counts"]["assertions"] == 0
+
+    # Once human-reviewed (regardless of valid/invalid/inconclusive verdict), both projections include it.
+    record_human_verdict(
+        db,
+        record_id="r",
+        verdict=verdict,
+        reviewer="reviewer_a",
+        rationale="checked specimen record",
+    )
+    doc["assertions"] = [obs, claim]
     save()
     answer = expand_kg(db, obs["object_id"])
     assert answer["clue_source_ids"] == ["paper"] and answer["clue_dois"] == ["10.1234/fixture"]
     assert answer["assertions"][0]["experiment_record"]["origin"] == origin
     assert answer["assertions"][0]["experiment_record"]["data_modality"] == modality
+    assert answer["assertions"][0]["experiment_record"]["effective_human_verdict"] == verdict.value
+    assert answer["assertions"][0]["experiment_record"]["effective_reviewer"] == "reviewer_a"
     driver = FakeDriver()
     sync_neo4j(db, driver=driver)
     assert any(edge[1] == "OBSERVED_IN" for edge in driver.edges)
@@ -427,6 +499,198 @@ def test_observation_and_literature(graph, origin):
     save()
     assert sync_neo4j(db, driver=driver)["pruned_counts"]["experiment_records"] == 1
     assert not driver.nodes and not driver.edges
+
+
+def test_duplicate_yaml_key_rejected_without_data_loss(graph, tmp_path):
+    db, doc, save = graph
+    save()
+    with sqlite_session(db, readonly=True) as c:
+        before_entities = c.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0]
+        before_assertions = c.execute("SELECT COUNT(*) FROM kg_assertions").fetchone()[0]
+    assert before_assertions == 36
+
+    dup_top = tmp_path / "dup_top.yaml"
+    dup_top.write_text(
+        yaml.safe_dump(doc, allow_unicode=True) + "\nassertions: []\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate YAML mapping key"):
+        import_kg_snapshot(db, dup_top)
+
+    dup_nested = tmp_path / "dup_nested.yaml"
+    dup_nested.write_text(
+        "entities:\n  - entity_id: e1\n    category: curve_feature\n    canonical_name: A\n    canonical_name: B\nassertions: []\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate YAML mapping key"):
+        import_kg_snapshot(db, dup_nested)
+
+    with sqlite_session(db, readonly=True) as c:
+        assert c.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0] == before_entities
+        assert c.execute("SELECT COUNT(*) FROM kg_assertions").fetchone()[0] == before_assertions
+
+
+def test_evidence_chunk_grounding_and_rewrite_pruning(graph, tmp_path):
+    db, doc, save = graph
+    rule_scope = next(a for a in doc["assertions"] if a["assertion_id"] == "std_gbt_228_1_2021_rule_1")
+    rule_untouched = next(
+        a for a in doc["assertions"] if a["assertion_id"] == "std_gbt_1040_1_2018_rule_3"
+    )
+
+    # Same-source wrong chunk (validity_notes chunk for a scope_summary quote) must be rejected.
+    with sqlite_session(db, readonly=True) as c:
+        wrong_same_source_chunk = c.execute(
+            "SELECT chunk_id FROM retrieval_chunks WHERE source_id=? AND section_path='validity_notes'",
+            (rule_scope["source_id"],),
+        ).fetchone()[0]
+    bad_doc = deepcopy(doc)
+    bad_rule = deepcopy(rule_scope)
+    bad_rule["qualifiers"]["chunk_id"] = wrong_same_source_chunk
+    bad_doc["assertions"] = [bad_rule]
+    with pytest.raises(ValueError, match="supporting retrieval chunk"):
+        import_kg_snapshot(db, dump(tmp_path / "bad_chunk.yaml", bad_doc))
+
+    # Import both approved assertions and sync to Neo4j.
+    doc["assertions"] = [rule_scope, rule_untouched]
+    save()
+    driver = FakeDriver()
+    sync_neo4j(db, driver=driver, namespace="ns1")
+    assert len([k for k in driver.nodes if k[0] == "TKBAssertion"]) == 2
+
+    # Rewrite same-version scope_summary via ingest_standards (same source_id and chunk_id), removing the quote.
+    standards = yaml.safe_load(STANDARDS.read_text())
+    for s in standards["standards"]:
+        s.update(review_status="human_approved", reviewer="fixture", reviewed_at="2025-01-01")
+        if s["source_id"] == "std_gbt_228_1_2021":
+            s["scope_summary"] = "修订后的金属室温拉伸摘要（不再包含原句）。"
+    ingest_standards(db, dump(tmp_path / "standards_rewritten.yaml", standards))
+
+    # Rewritten evidence disappears from SQLite expand and is pruned from Neo4j; untouched remains visible.
+    assert expand_kg(db, "GB/T 228.1")["assertions"] == []
+    kept = expand_kg(db, "夹持处断裂")
+    assert [a["assertion_id"] for a in kept["assertions"]] == ["std_gbt_1040_1_2018_rule_3"]
+    report = sync_neo4j(db, driver=driver, namespace="ns1")
+    assert report["synced_counts"]["assertions"] == 1
+    assert report["pruned_counts"]["assertions"] == 1
+    assert [
+        uid for label, uid in driver.nodes if label == "TKBAssertion"
+    ] == ["ns1:std_gbt_1040_1_2018_rule_3"]
+
+
+def test_concurrent_sync_cannot_resurrect_revoked_assertions(graph, monkeypatch):
+    import tensile_kb.kg.neo4j_sync as sync_mod
+
+    db, doc, save = graph
+    a = doc["assertions"][0]
+    doc["assertions"] = [a]
+    save()
+    driver = FakeDriver()
+    sync_neo4j(db, driver=driver, namespace="race")
+    assert len([k for k in driver.nodes if k[0] == "TKBAssertion"]) == 1
+
+    # Case 1: Deterministic interleave simulating external/bypassed sync B pruning while sync A holds stale snapshot.
+    interleaved = {"done": False}
+    orig_read = sync_mod._read_approved_snapshot
+
+    def read_with_interleave(path):
+        snap = orig_read(path)
+        if not interleaved["done"]:
+            interleaved["done"] = True
+            with sqlite_session(db) as c:
+                c.execute(
+                    "UPDATE kg_assertions SET review_status='rejected' WHERE assertion_id=?",
+                    (a["assertion_id"],),
+                )
+            # Simulate another host/process syncing against the same Neo4j target & namespace.
+            with monkeypatch.context() as inner:
+                inner.setattr(sync_mod, "_namespace_sync_lock", lambda *_: nullcontext())
+                b_report = sync_neo4j(db, driver=driver, namespace="race")
+                assert b_report["pruned_counts"]["assertions"] == 1
+                assert not driver.nodes and not driver.edges
+        return snap
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sync_mod, "_read_approved_snapshot", read_with_interleave)
+        with pytest.raises(RuntimeError, match="stale Neo4j sync snapshot"):
+            sync_neo4j(db, driver=driver, namespace="race")
+    assert not driver.nodes and not driver.edges
+
+    # Case 2: Two in-process threads targeting same namespace are serialized end-to-end by the lock.
+    with sqlite_session(db) as c:
+        c.execute(
+            "UPDATE kg_assertions SET review_status='human_approved', reviewer='fixture' WHERE assertion_id=?",
+            (a["assertion_id"],),
+        )
+    a_entered = threading.Event()
+    release_a = threading.Event()
+    first_call = {"seen": False}
+
+    def pause_first_write(_drv, *_args):
+        if not first_call["seen"]:
+            first_call["seen"] = True
+            a_entered.set()
+            assert release_a.wait(timeout=5)
+
+    serial_driver = FakeDriver(before_write=pause_first_write)
+    results = {}
+
+    def run_a():
+        results["a"] = sync_neo4j(db, driver=serial_driver, namespace="serial")
+
+    def run_b():
+        results["b"] = sync_neo4j(db, driver=serial_driver, namespace="serial")
+
+    t_a = threading.Thread(target=run_a)
+    t_a.start()
+    assert a_entered.wait(timeout=5)
+    with sqlite_session(db) as c:
+        c.execute(
+            "UPDATE kg_assertions SET review_status='rejected' WHERE assertion_id=?",
+            (a["assertion_id"],),
+        )
+    t_b = threading.Thread(target=run_b)
+    t_b.start()
+    release_a.set()
+    t_a.join(timeout=5)
+    t_b.join(timeout=5)
+    assert results["a"]["synced_counts"]["assertions"] == 1
+    assert results["b"]["pruned_counts"]["assertions"] == 1
+    assert not serial_driver.nodes and not serial_driver.edges
+
+
+def test_yaml_date_entity_properties_roundtrip_and_invalid_type(graph, tmp_path):
+    db, doc, save = graph
+    doc["assertions"] = [doc["assertions"][0]]
+    save()
+
+    # Unquoted YAML date (parsed by PyYAML as datetime.date) must import cleanly and roundtrip as ISO string.
+    yaml_text = yaml.safe_dump(doc, allow_unicode=True)
+    yaml_text = yaml_text.replace(
+        "canonical_name: GB/T 228.1\n",
+        "canonical_name: GB/T 228.1\n  properties:\n    observed_on: 2025-01-01\n",
+        1,
+    )
+    date_path = tmp_path / "with_date.yaml"
+    date_path.write_text(yaml_text, encoding="utf-8")
+    runner = CliRunner()
+    res = runner.invoke(app, ["kg", "import", "--file", str(date_path), "--db", str(db), "--json"])
+    assert res.exit_code == 0, res.output
+    hit = expand_kg(db, "GB/T 228.1")
+    assert hit["matched_entities"][0]["properties"] == {"observed_on": "2025-01-01"}
+    sync_neo4j(db, driver=FakeDriver(), namespace="dates")
+
+    # Non-finite float or non-JSON-serializable value must fail contract validation cleanly.
+    bad = deepcopy(doc)
+    bad["entities"][0]["properties"] = {"bad_num": float("nan")}
+    with pytest.raises(ValueError, match="non-finite"):
+        KGSnapshotContract.model_validate(bad)
+    bad_obj = deepcopy(doc)
+    bad_obj["entities"][0]["properties"] = {"bad_obj": object()}
+    with pytest.raises(ValueError, match="JSON-serializable"):
+        KGSnapshotContract.model_validate(bad_obj)
+    assert expand_kg(db, "GB/T 228.1")["matched_entities"][0]["properties"] == {
+        "observed_on": "2025-01-01"
+    }
 
 
 @pytest.mark.neo4j

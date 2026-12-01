@@ -1,12 +1,29 @@
 """Import-only contracts for a complete KG snapshot."""
 
+import json
+import math
 from enum import StrEnum
+from typing import Any
 
-from pydantic import Field, StrictFloat, StrictInt, field_validator, model_validator
+from pydantic import Field, StrictFloat, StrictInt, TypeAdapter, field_validator, model_validator
 
 from tensile_kb.audit import _has_private_path
 from tensile_kb.domain.enums import EntityCategory, StrainMethod, StressConvention
 from tensile_kb.domain.models import ContractBase, KGAssertionContract, KGEntityContract
+
+_JSON_DICT_ADAPTER = TypeAdapter(dict[str, Any])
+
+
+def _reject_non_finite(value: Any) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"non-finite float in entity properties: {value!r}")
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _reject_non_finite(k)
+            _reject_non_finite(v)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            _reject_non_finite(item)
 
 
 class KGPredicate(StrEnum):
@@ -72,6 +89,17 @@ class KGQualifierContract(ContractBase):
 
 
 class KGEntitySeedContract(KGEntityContract):
+    @field_validator("properties", mode="after")
+    @classmethod
+    def normalize_json_properties(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _reject_non_finite(value)
+        try:
+            dumped = _JSON_DICT_ADAPTER.dump_python(value, mode="json")
+            encoded = json.dumps(dumped, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"entity properties must be JSON-serializable: {exc}") from exc
+        return json.loads(encoded)
+
     @model_validator(mode="after")
     def clean_aliases(self):
         seen = {normalized(self.canonical_name), ""}
