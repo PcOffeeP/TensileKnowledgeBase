@@ -21,6 +21,8 @@ def _construct_unique_mapping(
 ) -> dict:
     mapping = {}
     for key_node, value_node in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            raise ValueError("YAML merge key ('<<') is not supported in KG snapshots")
         key = loader.construct_object(key_node, deep=deep)
         try:
             seen = key in mapping
@@ -221,41 +223,48 @@ _APPROVED = f"""SELECT a.*, {_entity_sql("sub")} AS subject, {_entity_sql("obj")
 def fetch_approved_kg_snapshot(conn) -> dict:
     groups = {k: {} for k in ("entities", "sources", "experiment_records")}
     assertions = []
-    cursor = conn.execute(_APPROVED)
-    columns = [col[0] for col in cursor.description]
-    rows = cursor.fetchall()
-    for row in rows:
-        a = dict(zip(columns, row))
-        source_fulltext = a.pop("_source_fulltext_allowed")
-        qualifiers = json.loads(a.pop("qualifiers_json"))
-        a["qualifiers"] = qualifiers
-        if a["assertion_kind"] in {"standard_rule", "literature_claim"}:
-            supporting = _find_supporting_chunks(
-                conn,
-                source_id=a["source_id"],
-                source_kind=a["source_kind"],
-                fulltext_allowed=source_fulltext,
-                evidence_locator=a["evidence_locator"],
-                evidence_quote=a["evidence_quote"],
-                chunk_id=qualifiers.get("chunk_id"),
-            )
-            if not supporting:
-                continue
-            a["evidence_chunk_ids"] = [cid for cid, _ in supporting]
-            a["evidence_chunk_sha256s"] = [sha for _, sha in supporting]
-        else:
-            a["evidence_chunk_ids"] = []
-            a["evidence_chunk_sha256s"] = []
-        for field, group, key in [
-            ("subject", "entities", "entity_id"),
-            ("object", "entities", "entity_id"),
-            ("source", "sources", "source_id"),
-            ("experiment_record", "experiment_records", "record_id"),
-        ]:
-            item = json.loads(a.pop(field))
-            if item[key] is not None:
-                groups[group][item[key]] = item
-        assertions.append(a)
+    started_tx = not conn.in_transaction
+    if started_tx:
+        conn.execute("BEGIN")
+    try:
+        cursor = conn.execute(_APPROVED)
+        columns = [col[0] for col in cursor.description]
+        rows = cursor.fetchall()
+        for row in rows:
+            a = dict(zip(columns, row))
+            source_fulltext = a.pop("_source_fulltext_allowed")
+            qualifiers = json.loads(a.pop("qualifiers_json"))
+            a["qualifiers"] = qualifiers
+            if a["assertion_kind"] in {"standard_rule", "literature_claim"}:
+                supporting = _find_supporting_chunks(
+                    conn,
+                    source_id=a["source_id"],
+                    source_kind=a["source_kind"],
+                    fulltext_allowed=source_fulltext,
+                    evidence_locator=a["evidence_locator"],
+                    evidence_quote=a["evidence_quote"],
+                    chunk_id=qualifiers.get("chunk_id"),
+                )
+                if not supporting:
+                    continue
+                a["evidence_chunk_ids"] = [cid for cid, _ in supporting]
+                a["evidence_chunk_sha256s"] = [sha for _, sha in supporting]
+            else:
+                a["evidence_chunk_ids"] = []
+                a["evidence_chunk_sha256s"] = []
+            for field, group, key in [
+                ("subject", "entities", "entity_id"),
+                ("object", "entities", "entity_id"),
+                ("source", "sources", "source_id"),
+                ("experiment_record", "experiment_records", "record_id"),
+            ]:
+                item = json.loads(a.pop(field))
+                if item[key] is not None:
+                    groups[group][item[key]] = item
+            assertions.append(a)
+    finally:
+        if started_tx and conn.in_transaction:
+            conn.rollback()
     return {
         "assertions": assertions,
         **{k: [items[i] for i in sorted(items)] for k, items in groups.items()},

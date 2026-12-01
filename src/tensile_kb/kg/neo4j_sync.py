@@ -72,15 +72,23 @@ def _read_current_epoch(session, state_uid: str) -> int:
 
 def _project(tx, snapshot, namespace, expected_epoch: int, snapshot_sha256: str):
     state_uid = f"{namespace}:__sync_state__"
-    cas = tx.run(
+    # Step 1: Acquire an exclusive write lock on TKBSyncState BEFORE reading s.epoch,
+    # preventing READ_COMMITTED concurrent transactions from both passing WHERE s.epoch.
+    tx.run(
         """MERGE (s:TKBSyncState {uid: $state_uid})
         ON CREATE SET s.tkb_namespace = $namespace, s.epoch = 0
-        WITH s
+        SET s._tkb_lock = true
+        REMOVE s._tkb_lock""",
+        state_uid=state_uid,
+        namespace=namespace,
+    ).consume()
+    # Step 2: Under the write lock, verify epoch has not advanced and bump it atomically.
+    cas = tx.run(
+        """MATCH (s:TKBSyncState {uid: $state_uid})
         WHERE s.epoch = $expected_epoch
         SET s.epoch = $expected_epoch + 1, s.snapshot_sha256 = $snapshot_sha256
         RETURN s.epoch AS new_epoch""",
         state_uid=state_uid,
-        namespace=namespace,
         expected_epoch=expected_epoch,
         snapshot_sha256=snapshot_sha256,
     ).single()

@@ -227,38 +227,42 @@ def test_grounding_and_rollback(graph, reason):
             assert c.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
 
 
-class FakeDriver:
-    """Interpret the small managed Cypher subset; keep actual UID nodes, edges, and sync epochs."""
+class _FakeTx:
+    def __init__(self, driver: "FakeDriver"):
+        self.driver = driver
+        self.held_locks: set[str] = set()
+        self.staged_nodes = None
+        self.staged_edges = None
+        self.staged_states = None
 
-    def __init__(self, *, before_write=None):
+    def run(self, statement, **params):
+        return self.driver._run_tx(self, statement, **params)
+
+
+class FakeDriver:
+    """Interpret the managed Cypher subset with per-state-node exclusive write locks."""
+
+    def __init__(self, *, before_write=None, after_state_lock=None):
         self.nodes = {}
         self.edges = set()
         self.constraints = set()
         self.sync_states = {}
-        self.in_tx = False
         self.before_write = before_write
+        self.after_state_lock = after_state_lock
+        self._meta_lock = threading.Lock()
+        self._state_locks: dict[str, threading.Lock] = {}
+
+    def _get_state_lock(self, uid: str) -> threading.Lock:
+        with self._meta_lock:
+            return self._state_locks.setdefault(uid, threading.Lock())
 
     def session(self, *, database):
         return nullcontext(self)
 
-    def execute_write(self, callback, *args):
-        if self.before_write is not None:
-            self.before_write(self, *args)
-        saved = (deepcopy(self.nodes), self.edges.copy(), deepcopy(self.sync_states))
-        self.in_tx = True
-        try:
-            return callback(self, *args)
-        except Exception:
-            self.nodes, self.edges, self.sync_states = saved
-            raise
-        finally:
-            self.in_tx = False
-
     def run(self, statement, **params):
         q = " ".join(statement.split())
-        count = 0
         single_row = None
-        if not self.in_tx:
+        with self._meta_lock:
             if q.startswith("CREATE CONSTRAINT "):
                 m = re.fullmatch(
                     r"CREATE CONSTRAINT (\w+) IF NOT EXISTS FOR \(n:(TKB\w+)\) REQUIRE n.uid IS UNIQUE",
@@ -272,51 +276,97 @@ class FakeDriver:
                 single_row = None if state is None else {"epoch": state["epoch"]}
             else:
                 raise AssertionError(q)
-        elif "MERGE (s:TKBSyncState" in q:
-            assert "TKBSyncState" in self.constraints
+        return SimpleNamespace(
+            consume=lambda: SimpleNamespace(counters=SimpleNamespace(nodes_deleted=0)),
+            single=lambda: single_row,
+        )
+
+    def execute_write(self, callback, *args):
+        if self.before_write is not None:
+            self.before_write(self, *args)
+        tx = _FakeTx(self)
+        try:
+            result = callback(tx, *args)
+            with self._meta_lock:
+                if tx.staged_nodes is not None:
+                    self.nodes = tx.staged_nodes
+                    self.edges = tx.staged_edges
+                    self.sync_states = tx.staged_states
+            return result
+        finally:
+            for uid in list(tx.held_locks):
+                self._get_state_lock(uid).release()
+            tx.held_locks.clear()
+
+    def _run_tx(self, tx: _FakeTx, statement, **params):
+        q = " ".join(statement.split())
+        count = 0
+        single_row = None
+        if "MERGE (s:TKBSyncState" in q:
+            assert "SET s._tkb_lock = true" in q and "REMOVE s._tkb_lock" in q
+            assert "WHERE s.epoch" not in q, "must acquire write lock before checking epoch"
+            with self._meta_lock:
+                assert "TKBSyncState" in self.constraints
             uid = params["state_uid"]
-            state = self.sync_states.setdefault(
-                uid, {"tkb_namespace": params["namespace"], "epoch": 0, "snapshot_sha256": None}
-            )
+            lock = self._get_state_lock(uid)
+            lock.acquire()
+            tx.held_locks.add(uid)
+            with self._meta_lock:
+                tx.staged_nodes = deepcopy(self.nodes)
+                tx.staged_edges = self.edges.copy()
+                tx.staged_states = deepcopy(self.sync_states)
+                tx.staged_states.setdefault(
+                    uid,
+                    {"tkb_namespace": params["namespace"], "epoch": 0, "snapshot_sha256": None},
+                )
+            if self.after_state_lock is not None:
+                self.after_state_lock(self, uid)
+        elif "MATCH (s:TKBSyncState {uid: $state_uid}) WHERE s.epoch = $expected_epoch" in q:
+            uid = params["state_uid"]
+            assert uid in tx.held_locks, "epoch checked without holding TKBSyncState write lock"
+            state = tx.staged_states[uid]
             if state["epoch"] == params["expected_epoch"]:
                 state["epoch"] = params["expected_epoch"] + 1
                 state["snapshot_sha256"] = params["snapshot_sha256"]
                 single_row = {"new_epoch": state["epoch"]}
         elif "SET n = row" in q:
             label = re.search(r"MERGE \(n:(\w+) \{uid: row.uid\}", q)[1]
-            assert label in self.constraints
+            with self._meta_lock:
+                assert label in self.constraints
             for row in params["rows"]:
-                self.nodes[label, row["uid"]] = row.copy()
+                tx.staged_nodes[label, row["uid"]] = row.copy()
         elif "DELETE r" in q:
             rel = re.search(r"\[r:(\w+)\]", q)[1]
             assert "old.uid <> row.target" in q and "row.target IS NULL" in q
             for row in params["rows"]:
-                self.edges -= {
-                    e for e in self.edges if e[:2] == (row["uid"], rel) and e[2][1] != row["target"]
+                tx.staged_edges -= {
+                    e
+                    for e in tx.staged_edges
+                    if e[:2] == (row["uid"], rel) and e[2][1] != row["target"]
                 }
         elif "MERGE (a)-[:" in q:
             rel = re.search(r"MERGE \(a\)-\[:(\w+)\]->\(n\)", q)[1]
             label = re.search(r"\(n:(\w+) \{uid:row.target\}", q)[1]
             for row in params["rows"]:
                 key = label, row["target"]
-                if key in self.nodes and ("TKBAssertion", row["uid"]) in self.nodes:
-                    self.edges.add((row["uid"], rel, key))
+                if key in tx.staged_nodes and ("TKBAssertion", row["uid"]) in tx.staged_nodes:
+                    tx.staged_edges.add((row["uid"], rel, key))
         else:
             m = re.fullmatch(
                 r"MATCH \(n:(\w+) \{tkb_namespace:\$namespace\}\) WHERE NOT n.uid IN \$uids DETACH DELETE n",
                 q,
             )
             assert m, q
-            for key, node in self.nodes.copy().items():
+            for key, node in tx.staged_nodes.copy().items():
                 if (
                     key[0] == m[1]
                     and node["tkb_namespace"] == params["namespace"]
                     and key[1] not in params["uids"]
                 ):
-                    del self.nodes[key]
+                    del tx.staged_nodes[key]
                     count += 1
-                    self.edges -= {
-                        e for e in self.edges if e[2] == key or ("TKBAssertion", e[0]) == key
+                    tx.staged_edges -= {
+                        e for e in tx.staged_edges if e[2] == key or ("TKBAssertion", e[0]) == key
                     }
         return SimpleNamespace(
             consume=lambda: SimpleNamespace(counters=SimpleNamespace(nodes_deleted=count)),
@@ -525,9 +575,66 @@ def test_duplicate_yaml_key_rejected_without_data_loss(graph, tmp_path):
     with pytest.raises(ValueError, match="duplicate YAML mapping key"):
         import_kg_snapshot(db, dup_nested)
 
+    merge_yaml = tmp_path / "merge_key.yaml"
+    merge_yaml.write_text(
+        "defaults: &base\n  category: curve_feature\nentities:\n  - <<: *base\n    entity_id: e1\n    canonical_name: A\nassertions: []\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="merge key"):
+        import_kg_snapshot(db, merge_yaml)
+
     with sqlite_session(db, readonly=True) as c:
         assert c.execute("SELECT COUNT(*) FROM kg_entities").fetchone()[0] == before_entities
         assert c.execute("SELECT COUNT(*) FROM kg_assertions").fetchone()[0] == before_assertions
+
+
+def test_snapshot_read_is_single_sqlite_transaction(graph, tmp_path, monkeypatch):
+    import tensile_kb.kg.store as store_mod
+
+    db, doc, save = graph
+    a1 = next(a for a in doc["assertions"] if a["assertion_id"] == "std_gbt_228_1_2021_rule_1")
+    a2 = next(a for a in doc["assertions"] if a["assertion_id"] == "std_gbt_1040_1_2018_rule_3")
+    doc["assertions"] = [a1, a2]
+    save()
+    with sqlite_session(db, readonly=True) as c:
+        baseline = fetch_approved_kg_snapshot(c)
+    expected_hashes = {
+        a["assertion_id"]: a["evidence_chunk_sha256s"] for a in baseline["assertions"]
+    }
+    assert len(expected_hashes) == 2
+
+    orig_find = store_mod._find_supporting_chunks
+    calls = {"n": 0}
+
+    def interleave_rewrite(*args, **kwargs):
+        result = orig_find(*args, **kwargs)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Commit a rewrite removing both quotes via an independent connection mid-snapshot.
+            standards = yaml.safe_load(STANDARDS.read_text())
+            for s in standards["standards"]:
+                s.update(
+                    review_status="human_approved", reviewer="fixture", reviewed_at="2025-01-01"
+                )
+                if s["source_id"] == "std_gbt_228_1_2021":
+                    s["scope_summary"] = "已改写摘要（删除旧引文）。"
+                if s["source_id"] == "std_gbt_1040_1_2018":
+                    s["validity_notes"] = "已改写说明（删除旧引文）。"
+            ingest_standards(db, dump(tmp_path / "rewritten_both.yaml", standards))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_mod, "_find_supporting_chunks", interleave_rewrite)
+        with sqlite_session(db, readonly=True) as c:
+            mid = fetch_approved_kg_snapshot(c)
+    assert {a["assertion_id"]: a["evidence_chunk_sha256s"] for a in mid["assertions"]} == expected_hashes
+
+    # Next read after commit sees neither rewritten assertion.
+    with sqlite_session(db, readonly=True) as c:
+        after = fetch_approved_kg_snapshot(c)
+    assert after["assertions"] == []
+    assert expand_kg(db, "GB/T 228.1")["assertions"] == []
+    assert expand_kg(db, "夹持处断裂")["assertions"] == []
 
 
 def test_evidence_chunk_grounding_and_rewrite_pruning(graph, tmp_path):
@@ -588,9 +695,73 @@ def test_concurrent_sync_cannot_resurrect_revoked_assertions(graph, monkeypatch)
     sync_neo4j(db, driver=driver, namespace="race")
     assert len([k for k in driver.nodes if k[0] == "TKBAssertion"]) == 1
 
-    # Case 1: Deterministic interleave simulating external/bypassed sync B pruning while sync A holds stale snapshot.
+    # Case 1: Two concurrent sessions (no shared local lock) hold the same base_epoch;
+    # B acquires the TKBSyncState write lock first, prunes and commits; A blocks on the lock,
+    # then sees the bumped epoch and is rejected without resurrecting the revoked assertion.
+    b_locked = threading.Event()
+    release_b = threading.Event()
+    b_tid = None
+
+    def pause_b_under_lock(_drv, _uid):
+        if threading.get_ident() == b_tid:
+            b_locked.set()
+            assert release_b.wait(timeout=5)
+
+    race_driver = FakeDriver(after_state_lock=pause_b_under_lock)
+    sync_neo4j(db, driver=race_driver, namespace="race")
+    initial_epoch = race_driver.sync_states["race:__sync_state__"]["epoch"]
+    assert len([k for k in race_driver.nodes if k[0] == "TKBAssertion"]) == 1
+
+    old_snap = sync_mod._read_approved_snapshot(db)
+    with sqlite_session(db) as c:
+        c.execute(
+            "UPDATE kg_assertions SET review_status='rejected' WHERE assertion_id=?",
+            (a["assertion_id"],),
+        )
+    new_snap = sync_mod._read_approved_snapshot(db)
+
+    err_a: list[Exception] = []
+
+    def tx_b():
+        nonlocal b_tid
+        b_tid = threading.get_ident()
+        race_driver.execute_write(
+            sync_mod._project, new_snap, "race", initial_epoch, sync_mod._snapshot_sha256(new_snap)
+        )
+
+    def tx_a():
+        try:
+            race_driver.execute_write(
+                sync_mod._project,
+                old_snap,
+                "race",
+                initial_epoch,
+                sync_mod._snapshot_sha256(old_snap),
+            )
+        except Exception as exc:  # noqa: BLE001
+            err_a.append(exc)
+
+    tb = threading.Thread(target=tx_b)
+    tb.start()
+    assert b_locked.wait(timeout=5)
+    ta = threading.Thread(target=tx_a)
+    ta.start()
+    release_b.set()
+    tb.join(timeout=5)
+    ta.join(timeout=5)
+    assert len(err_a) == 1 and "stale Neo4j sync snapshot" in str(err_a[0])
+    assert race_driver.sync_states["race:__sync_state__"]["epoch"] == initial_epoch + 1
+    assert not race_driver.nodes and not race_driver.edges
+
+    # Case 2: End-to-end sync_neo4j with interleaved external sync B fails closed.
     interleaved = {"done": False}
     orig_read = sync_mod._read_approved_snapshot
+    with sqlite_session(db) as c:
+        c.execute(
+            "UPDATE kg_assertions SET review_status='human_approved', reviewer='fixture' WHERE assertion_id=?",
+            (a["assertion_id"],),
+        )
+    sync_neo4j(db, driver=driver, namespace="race")
 
     def read_with_interleave(path):
         snap = orig_read(path)
@@ -601,7 +772,6 @@ def test_concurrent_sync_cannot_resurrect_revoked_assertions(graph, monkeypatch)
                     "UPDATE kg_assertions SET review_status='rejected' WHERE assertion_id=?",
                     (a["assertion_id"],),
                 )
-            # Simulate another host/process syncing against the same Neo4j target & namespace.
             with monkeypatch.context() as inner:
                 inner.setattr(sync_mod, "_namespace_sync_lock", lambda *_: nullcontext())
                 b_report = sync_neo4j(db, driver=driver, namespace="race")
@@ -615,7 +785,7 @@ def test_concurrent_sync_cannot_resurrect_revoked_assertions(graph, monkeypatch)
             sync_neo4j(db, driver=driver, namespace="race")
     assert not driver.nodes and not driver.edges
 
-    # Case 2: Two in-process threads targeting same namespace are serialized end-to-end by the lock.
+    # Case 3: Two in-process threads targeting same namespace are serialized end-to-end by the lock.
     with sqlite_session(db) as c:
         c.execute(
             "UPDATE kg_assertions SET review_status='human_approved', reviewer='fixture' WHERE assertion_id=?",
@@ -663,11 +833,11 @@ def test_yaml_date_entity_properties_roundtrip_and_invalid_type(graph, tmp_path)
     doc["assertions"] = [doc["assertions"][0]]
     save()
 
-    # Unquoted YAML date (parsed by PyYAML as datetime.date) must import cleanly and roundtrip as ISO string.
+    # Unquoted YAML date + nested string keys must import cleanly and roundtrip.
     yaml_text = yaml.safe_dump(doc, allow_unicode=True)
     yaml_text = yaml_text.replace(
         "canonical_name: GB/T 228.1\n",
-        "canonical_name: GB/T 228.1\n  properties:\n    observed_on: 2025-01-01\n",
+        "canonical_name: GB/T 228.1\n  properties:\n    observed_on: 2025-01-01\n    nested:\n      note: ok\n",
         1,
     )
     date_path = tmp_path / "with_date.yaml"
@@ -676,8 +846,22 @@ def test_yaml_date_entity_properties_roundtrip_and_invalid_type(graph, tmp_path)
     res = runner.invoke(app, ["kg", "import", "--file", str(date_path), "--db", str(db), "--json"])
     assert res.exit_code == 0, res.output
     hit = expand_kg(db, "GB/T 228.1")
-    assert hit["matched_entities"][0]["properties"] == {"observed_on": "2025-01-01"}
+    assert hit["matched_entities"][0]["properties"] == {
+        "observed_on": "2025-01-01",
+        "nested": {"note": "ok"},
+    }
     sync_neo4j(db, driver=FakeDriver(), namespace="dates")
+
+    # Colliding non-string nested YAML mapping keys (1 vs "1") must be rejected without altering stored snapshot.
+    non_str_yaml = yaml.safe_dump(doc, allow_unicode=True).replace(
+        "canonical_name: GB/T 228.1\n",
+        'canonical_name: GB/T 228.1\n  properties:\n    nested:\n      1: numeric\n      "1": text\n',
+        1,
+    )
+    non_str_path = tmp_path / "non_str_keys.yaml"
+    non_str_path.write_text(non_str_yaml, encoding="utf-8")
+    with pytest.raises(ValueError, match="mapping keys must be strings"):
+        import_kg_snapshot(db, non_str_path)
 
     # Non-finite float or non-JSON-serializable value must fail contract validation cleanly.
     bad = deepcopy(doc)
@@ -689,7 +873,8 @@ def test_yaml_date_entity_properties_roundtrip_and_invalid_type(graph, tmp_path)
     with pytest.raises(ValueError, match="JSON-serializable"):
         KGSnapshotContract.model_validate(bad_obj)
     assert expand_kg(db, "GB/T 228.1")["matched_entities"][0]["properties"] == {
-        "observed_on": "2025-01-01"
+        "observed_on": "2025-01-01",
+        "nested": {"note": "ok"},
     }
 
 
@@ -697,12 +882,15 @@ def test_yaml_date_entity_properties_roundtrip_and_invalid_type(graph, tmp_path)
 def test_live_projection(graph):
     import os
 
+    import tensile_kb.kg.neo4j_sync as sync_mod
+
     if not os.getenv("TKB_TEST_NEO4J"):
         pytest.skip("set TKB_TEST_NEO4J to enable live integration")
     neo = pytest.importorskip("neo4j")
     db, doc, save = graph
     save()
     namespace = "test_" + uuid4().hex
+    state_uid = f"{namespace}:__sync_state__"
     with neo.GraphDatabase.driver(
         os.getenv("NEO4J_URI", "bolt://127.0.0.1:7687"),
         auth=(os.getenv("NEO4J_USER", "neo4j"), os.getenv("NEO4J_PASSWORD", "tensile_kb_local")),
@@ -723,7 +911,66 @@ def test_live_projection(graph):
                     ).single()["n"]
                     == 108
                 )
+                base_epoch = sync_mod._read_current_epoch(session, state_uid)
+
+            # Dual-session live concurrency regression: B commits pruning while A blocks on
+            # TKBSyncState write lock with the same base_epoch; A must be rejected and epoch bumps once.
+            old_snap = sync_mod._read_approved_snapshot(db)
+            revoked_id = doc["assertions"][0]["assertion_id"]
+            with sqlite_session(db) as c:
+                c.execute(
+                    "UPDATE kg_assertions SET review_status='rejected' WHERE assertion_id=?",
+                    (revoked_id,),
+                )
+            new_snap = sync_mod._read_approved_snapshot(db)
+            err_a: list[Exception] = []
+            a_started = threading.Event()
+
+            with driver.session(database="neo4j") as sb, driver.session(database="neo4j") as sa:
+                tx_b = sb.begin_transaction()
+                try:
+                    sync_mod._project(
+                        tx_b, new_snap, namespace, base_epoch, sync_mod._snapshot_sha256(new_snap)
+                    )
+
+                    def run_tx_a():
+                        tx_a = sa.begin_transaction()
+                        try:
+                            a_started.set()
+                            sync_mod._project(
+                                tx_a,
+                                old_snap,
+                                namespace,
+                                base_epoch,
+                                sync_mod._snapshot_sha256(old_snap),
+                            )
+                            tx_a.commit()
+                        except Exception as exc:  # noqa: BLE001
+                            tx_a.rollback()
+                            err_a.append(exc)
+
+                    t_a = threading.Thread(target=run_tx_a)
+                    t_a.start()
+                    assert a_started.wait(timeout=5)
+                    tx_b.commit()
+                    t_a.join(timeout=10)
+                except Exception:
+                    tx_b.rollback()
+                    raise
+
+            assert len(err_a) == 1 and "stale Neo4j sync snapshot" in str(err_a[0])
+            with driver.session(database="neo4j") as session:
+                assert sync_mod._read_current_epoch(session, state_uid) == base_epoch + 1
+                assert (
+                    session.run(
+                        "MATCH (a:TKBAssertion {uid:$uid}) RETURN count(a) AS n",
+                        uid=f"{namespace}:{revoked_id}",
+                    ).single()["n"]
+                    == 0
+                )
         finally:
             doc.update(entities=[], assertions=[])
             save()
             sync_neo4j(db, driver=driver, namespace=namespace)
+            with driver.session(database="neo4j") as session:
+                session.run("MATCH (s:TKBSyncState {uid:$uid}) DELETE s", uid=state_uid).consume()

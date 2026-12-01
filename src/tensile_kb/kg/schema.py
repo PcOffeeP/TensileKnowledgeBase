@@ -14,16 +14,19 @@ from tensile_kb.domain.models import ContractBase, KGAssertionContract, KGEntity
 _JSON_DICT_ADAPTER = TypeAdapter(dict[str, Any])
 
 
-def _reject_non_finite(value: Any) -> None:
+def _validate_property_value(value: Any) -> None:
     if isinstance(value, float) and not math.isfinite(value):
         raise ValueError(f"non-finite float in entity properties: {value!r}")
     if isinstance(value, dict):
         for k, v in value.items():
-            _reject_non_finite(k)
-            _reject_non_finite(v)
+            if not isinstance(k, str):
+                raise TypeError(
+                    f"entity properties mapping keys must be strings, got {type(k).__name__}: {k!r}"
+                )
+            _validate_property_value(v)
     elif isinstance(value, (list, tuple, set)):
         for item in value:
-            _reject_non_finite(item)
+            _validate_property_value(item)
 
 
 class KGPredicate(StrEnum):
@@ -92,8 +95,8 @@ class KGEntitySeedContract(KGEntityContract):
     @field_validator("properties", mode="after")
     @classmethod
     def normalize_json_properties(cls, value: dict[str, Any]) -> dict[str, Any]:
-        _reject_non_finite(value)
         try:
+            _validate_property_value(value)
             dumped = _JSON_DICT_ADAPTER.dump_python(value, mode="json")
             encoded = json.dumps(dumped, ensure_ascii=False, sort_keys=True, allow_nan=False)
         except (TypeError, ValueError) as exc:
