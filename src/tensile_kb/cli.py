@@ -27,6 +27,8 @@ from tensile_kb.domain.enums import HumanVerdict
 from tensile_kb.ingest.curves import import_curves
 from tensile_kb.ingest.scalar_table import import_scalar_table
 from tensile_kb.ingest.visual_csv import import_visual_csv
+from tensile_kb.kg.neo4j_sync import sync_neo4j
+from tensile_kb.kg.store import expand_kg, import_kg_snapshot
 from tensile_kb.knowledge.sources import ingest_papers, ingest_standards
 from tensile_kb.retrieval.eval import run_eval, show_eval_run
 from tensile_kb.retrieval.index import build_index, get_index_status
@@ -221,11 +223,38 @@ def _report(fn, as_json, *args, **kwargs):
     try:
         result = fn(*args, **kwargs)
     except (
-        ValueError, LookupError, OSError, sqlite3.Error, csv.Error, yaml.YAMLError, ImportError, BadZipFile
+        ValueError, LookupError, OSError, sqlite3.Error, csv.Error, yaml.YAMLError, ImportError, RuntimeError, BadZipFile
     ) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps(result, ensure_ascii=False, indent=None if as_json else 2))
+
+
+kg_app = typer.Typer(no_args_is_help=True)
+app.add_typer(kg_app, name="kg")
+
+
+@kg_app.command("import")
+def cmd_kg_import(file: Annotated[Path, typer.Option()], db: DbOption = None, as_json: JsonOption = False):
+    """Reconcile the complete KG snapshot (absent assertions and entities are removed)."""
+    _report(import_kg_snapshot, as_json, _target(db), file)
+
+
+@kg_app.command("expand")
+def cmd_kg_expand(query: str, category: str | None = None, assertion_kind: str | None = None,
+                  direction: str = "both", limit: int = 50, db: DbOption = None, as_json: JsonOption = False):
+    """Expand approved evidence by one hop, offline."""
+    _report(expand_kg, as_json, _target(db), query, category=category, assertion_kind=assertion_kind,
+            direction=direction, limit=limit)
+
+
+@kg_app.command("sync-neo4j")
+def cmd_kg_sync(uri: str | None = None, user: str | None = None, password: str | None = None,
+                database: str = "neo4j", namespace: str = "tensile_kb", dry_run: bool = False,
+                db: DbOption = None, as_json: JsonOption = False):
+    """Project approved evidence and prune stale nodes in one namespace."""
+    _report(sync_neo4j, as_json, _target(db), uri=uri, user=user, password=password, database=database,
+            namespace=namespace, dry_run=dry_run)
 
 
 index_app = typer.Typer(no_args_is_help=True)
