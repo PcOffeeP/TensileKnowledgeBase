@@ -1,7 +1,7 @@
 # TensileKnowledgeBase 整体设计方案与实施蓝图
 
-**版本：** `v1.0.0`（PR-1 空库契约收口基线）
-**状态：** 已完成 Stage 0 骨架、Git PR 协作流与 PR-1 底座硬化（顺序迁移、4 表契约收口、产物路径守卫、`tkb audit` 与离线 CI）；PR-2 至 PR-7 按序实施。
+**版本：** `v1.1.0`（PR-1–PR-6 代码基线已合入，实验域真实数据已落库）
+**状态：** 已合并 Stage 0、PR-1 至 PR-6 与工作树零残留治理（PR #1–#8）；本机主库已完成 175 条视觉基线、188 组标量表与 55 条公开实测曲线验收导入；代码主线剩余 **PR-7（联合查询与答辩证据包）**，知识域/图谱域真实语料转正与人工复核待后续收口。
 **仓库位置：** `TensileKnowledgeBase`（独立 Git / `uv` 项目）
 
 ---
@@ -116,12 +116,12 @@ flowchart TD
 ## 5. 三大核心模块详细设计
 
 ### 5.1 模块 A：多源实验数据导入、曲线特征提取与复核标记
-1. **视觉 CSV 只读导入器（`ingest/visual_csv.py`，PR-2 实现）**：
+1. **视觉 CSV 只读导入器（`ingest/visual_csv.py`，已于 PR-2 实现并完成 175 条入库）**：
    - 以 `utf-8-sig` 按列名读取 `annotation-table-full.csv`（110 条）与 `BlenderTensileVideo/datasets/video-V1/labels.csv`（65 条，同步校验同目录 `manifest.json` 哈希、行数与列集合）；
    - 材料大类映射：原始 `材料类型` 完整保留于 `raw_metadata_json`；合成 4 条备注标明陶瓷的 `其他(无机非)` 显式映射为 `陶瓷`，真实表无备注的 `video_0050`（`其他(无机非)`）与 `video_0015 / video_0082`（`其他(编织结构)`）暂保留原分类待人工核查；
    - 自动触发 6 类复核/信息提醒标记（核心 3 类：`异常_未夹紧 = '是'` → `clamping_slip`、`断裂位置 = '夹持根部'` → `grip_region_failure`、`异常_视频异常 = '是'` → `video_quality_anomaly`；扩展 3 类：`断裂位置 = '标距外非根部'` → `out_of_gauge_fracture`、`异常_爆炸性断裂 = '是'` → `explosive_fracture`、`标注状态 = '无法判读'` → `unreadable_annotation`），同事务更新 `auto_review_status`；合成视频按 `origin` 与真实试验复核队列物理隔离。
-2. **公开拉伸曲线特征提取器（`curves/`，PR-3 实现）**：
-   - 采用**按数据集 YAML 声明列映射与单位**的白名单机制（拒绝盲猜未知 Excel 表头），精选 `zenodo.15462543`（ISO 527-2 纯 PEEK）与 `zenodo.18496443 / 18496444 / 18496449`（ASTM D638 纯 PEEK / PEEK-CF10 / CF20 / GF20）中格式清晰的 30~50 条实测曲线入库验证；
+2. **公开拉伸曲线特征提取器（`curves/`，已于 PR-3 实现并完成 55 条实测曲线 + 188 组标量入库）**：
+   - 采用**按数据集 YAML 声明列映射与单位**的白名单机制（拒绝盲猜未知 Excel 表头），已在本机完成 `zenodo.15462543`（ISO 527-2 纯 PEEK，19 条，其中 4 条因拟合点不足自动生成 `curve_insufficient_fit_points` 标记）与 FRADDCO `zenodo.18496443 / 18496444 / 18496449`（ASTM D638 纯 PEEK / PEEK-CF10 / CF20 / GF20，共 36 条）合计 55 条实测曲线及 `zenodo.16815549` 188 组标量表的入库验证；
    - 提取特征保存完整可复算上下文：线性段斜率（记录拟合应变区间、样本点数、$R^2$，并根据 `strain_method` 区分引伸计/DIC 模量与含机架柔度的横梁表观斜率）、峰值应力 $\sigma_{\max}$ 及对应位置、峰值前后载荷突降事件；
    - 金属（`GB/T 228.1`）与常温先进陶瓷（`ASTM C1273`）在缺乏本地实测曲线阶段，通过标准驱动规则配置标记为 `rule_framework_pending_data`，仅在单测合成夹具上验证代码通路，不混充实测结论。
 
@@ -141,8 +141,8 @@ flowchart TD
    - 五类实体严格对齐领域概念：`material_process`（材料与工艺参数）、`specimen_standard`（试样装夹规范）、`curve_feature`（曲线形态特征）、`visual_phenomenon`（宏观变形现象）、`failure_criterion`（断裂模式与复核判据）；
    - 在 Neo4j 中采用**可回溯断言节点模式** `(s:Entity)<-[:SUBJECT]-(a:Assertion)-[:OBJECT]->(o:Entity)` 并连接 `(a)-[:SUPPORTED_BY]->(src:Source)`，天然支持同一实体对存在多篇文献或标准条款的不同限定条件描述。
 2. **双模运行保障**：
-   - 所有经人工抽检确认（`review_status = 'human_approved'`，目标规模 150~200 条精品三元组）的断言主存于 SQLite `kg_assertions`；
-   - 当本地 Docker `neo4j` 容器运行时，`tkb sync-neo4j` 幂等同步全图；当 Docker 未启动时，仍可通过 SQLite 图查询接口执行一跳关联扩展并衔接双路混合检索。
+   - 所有经人工抽检确认（`review_status = 'human_approved'`，先以 30~50 条精品打通全链路，再扩充至 150~200 条）的断言主存于 SQLite `kg_assertions`；
+   - 当本地 Docker `neo4j` 容器（已锁定 `neo4j:5.26-community`）运行时，`tkb kg sync-neo4j` 在指定命名空间内幂等同步全图并自动回收撤销/过期节点；当 Docker 未启动时，仍可通过 SQLite 离线一跳接口（`tkb kg expand`）执行关联扩展并衔接双路混合检索。
 
 ---
 
@@ -150,16 +150,17 @@ flowchart TD
 
 遵循“合成 fixture 先行合入可测代码，真实数据与人工审核独立门禁验收”的双轨策略，按 7 个高内聚垂直 PR 推进：
 
-| 阶段 / PR | 核心任务 | 客观验收判据 |
-| :--- | :--- | :--- |
-| **Stage 0（已完成）**<br>项目骨架与 PR 工作流 | 建立独立仓库、`pyproject.toml`、`compose.yaml`、SQLite 12+1 表与 Pydantic 契约、`tkb` CLI、离线单测及 `git-pr-workflow`。 | `uv run --extra dev pytest` 全绿；`uv run tkb init-db` 与 `uv run tkb doctor` 通过且对相邻仓库 0 修改。 |
-| **PR-1（底座加固）**<br>`work/tkb-01a-core-hardening` | 顺序迁移器（含校验和、旧空库兼容与非空迁移前备份）、一次性收口 4 张空库表 DDL/Pydantic、通用产物路径守卫、`tkb audit`、pytest marker 分层与双 job 离线 CI。 | 迁移/篡改/防删人工裁决/路径白名单/审计单测全绿；`uv run --extra dev ruff check .` 与 `uv run tkb audit --strict` 通过；远端 PR CI 跑通。 |
-| **PR-2（视觉与复核闭环）**<br>`work/tkb-01b-visual-and-review` | 110+65 视觉幂等导入（禁 `INSERT OR REPLACE`、manifest 校验、受控材料映射、6 类自动提醒与合成队列隔离）+ `tkb review list/show/decide` 人工复核闭环。 | 合成 fixture 全绿；本机导入视觉=175、配对=0、零越权写 `human_verdict`；重导计数不变且保留既有人工裁决历史。 |
-| **PR-3（标量隔离与曲线引擎）**<br>`work/tkb-01c-curves-and-scalar` | 188 组标量表隔离导入（含 `raw_row_json`）、声明式数据集 YAML、规范化通道 CSV 原子落盘与哈希、描述性斜率/峰值/突降提取、金属/陶瓷规则框架与 30~50 条实测曲线验收。 | 合成曲线回归精确通过；`crosshead`/`load_only` 拦截生效；标量零串表；实测曲线输出逐文件质检报告。 |
-| **PR-4（标准摘要与 OA 切块）**<br>`work/tkb-02a-sources-and-chunking` | 9 条标准摘要核对转正（四位年份、`fulltext_allowed=0` 硬锁、审核人留痕）、OA 许可门禁与 `PyMuPDF` 正文/三线表切块（`Docling` 局部对照）。 | 正式语料零 draft/rejected；无许可文件禁生全文块；三线表保留表题/表头单位/表注与页码并完成抽检。 |
-| **PR-5（双路检索与评测）**<br>`work/tkb-02b-hybrid-rag-eval` | Chroma (BGE-M3) + 术语保护 BM25 + RRF ($k=60$) + generation manifest 原子切换 + 15~30 题源级 `Recall@5` 评测与 `docs/results/` 导出。 | 离线单测用轻量 mock 向量全绿；40+ OA 真实语料输出可精确复算分子/分母的三路 `Recall@5` 对照表。 |
-| **PR-6（图谱与 Neo4j 回收同步）**<br>`work/tkb-03a-kg-and-neo4j` | 规范谓词/别名/qualifier 契约、双层 `human_approved` 离线一跳查询与 `tkb kg sync-neo4j` 幂等同步（含撤销审核后回收过期节点）；先 30~50 条精品打通，后扩至 150~200 条。 | 重复同步前后计数一致；未审断言或引用草稿来源断言为 0；撤销审核后 Neo4j 同步清理。 |
-| **PR-7（联合查询与答辩证据包）**<br>`work/tkb-03b-joint-query-and-pack` | 图谱扩展 + 双路检索联合查询（显式标注 `backend=neo4j|sqlite`）、`tkb report export`、锁版重建指南与端到端答辩核查案例。 | 干净环境按文档可复现；`tkb audit --strict` 对 `docs/results/` 静态合规全绿；覆盖标准、OA 与实测曲线复核案例。 |
+| 阶段 / PR | 当前状态 | 核心任务 | 客观验收判据 |
+| :--- | :--- | :--- | :--- |
+| **Stage 0**<br>项目骨架与 PR 工作流 | **已完成**（PR #1，2026-11-28） | 建立独立仓库、`pyproject.toml`、`compose.yaml`、SQLite 12+1 表与 Pydantic 契约、`tkb` CLI、离线单测及 `git-pr-workflow`。 | `uv run --extra dev pytest` 全绿；`uv run tkb init-db` 与 `uv run tkb doctor` 通过且对相邻仓库 0 修改。 |
+| **PR-1（底座加固）**<br>`work/tkb-01a-core-hardening` | **已完成**（PR #2，2026-11-29） | 顺序迁移器（含校验和、旧空库兼容与非空迁移前备份）、一次性收口 4 张空库表 DDL/Pydantic、通用产物路径守卫、`tkb audit`、pytest marker 分层与双 job 离线 CI。 | 迁移/篡改/防删人工裁决/路径白名单/审计单测全绿；`uv run --extra dev ruff check .` 与 `uv run tkb audit --strict` 通过；远端 PR CI 跑通。 |
+| **PR-2（视觉与复核闭环）**<br>`work/tkb-01b-visual-and-review` | **已完成**（PR #3，2026-11-29；本机 175 条已入库） | 110+65 视觉幂等导入（禁 `INSERT OR REPLACE`、manifest 校验、受控材料映射、6 类自动提醒与合成队列隔离）+ `tkb review list/show/decide` 人工复核闭环。 | 合成 fixture 全绿；本机导入视觉=175、配对=0、零越权写 `human_verdict`；重导计数不变且保留既有人工裁决历史。 |
+| **PR-3（标量隔离与曲线引擎）**<br>`work/tkb-01c-curves-and-scalar` | **代码已合并 + 本机已入库**（PR #4，2026-11-29；2026-12-02 实测 188 标量 + 55 曲线入库） | 188 组标量表隔离导入（含 `raw_row_json`）、声明式数据集 YAML、规范化通道 CSV 原子落盘与哈希、描述性斜率/峰值/突降提取、金属/陶瓷规则框架与实测曲线验收。 | 合成曲线回归精确通过；`crosshead`/`load_only` 拦截生效；标量零串表；本机已入库 188 标量 + 55 曲线（含 4 条拟合点不足提醒），待按需归档质检报告与人工复核。 |
+| **PR-4（标准摘要与 OA 切块）**<br>`work/tkb-02a-sources-and-chunking` | **代码已合并**（PR #5，2026-11-30；待真实标准转正与 OA 文献入库） | 9 条标准摘要核对转正（四位年份、`fulltext_allowed=0` 硬锁、审核人留痕）、OA 许可门禁与 `PyMuPDF` 正文/三线表切块（`Docling` 局部对照）。 | 正式语料零 draft/rejected；无许可文件禁生全文块；三线表保留表题/表头单位/表注与页码并完成抽检。 |
+| **PR-5（双路检索与评测）**<br>`work/tkb-02b-hybrid-rag-eval` | **代码已合并**（PR #6，2026-11-30；待真实语料与 BGE-M3 评测） | Chroma (BGE-M3) + 术语保护 BM25 + RRF ($k=60$) + generation manifest 原子切换 + 15~30 题源级 `Recall@5` 评测与 `docs/results/` 导出。 | 离线单测用轻量 mock 向量全绿；40+ OA 真实语料输出可精确复算分子/分母的三路 `Recall@5` 对照表。 |
+| **工程治理（零残留自检）**<br>`work/workflow-clean-worktree` | **已完成**（PR #7，2026-11-30） | 新增 `scripts/verify_worktree.sh`（临时目录 `TKB_DB_PATH` 自检零残留）并升级 `scripts/sync_and_clean.sh` 仅安全放行 0 业务行空壳 DB。 | `tests/test_pr_workflow.py` 12 项回归全绿；任务 worktree 自检后保持零 `var/` 残留。 |
+| **PR-6（图谱与 Neo4j 回收同步）**<br>`work/tkb-03a-kg-and-neo4j` | **代码已合并**（PR #8，2026-12-02；待三元组审核与 Docker Neo4j 联测） | 规范谓词/别名/qualifier 契约、双层 `human_approved` 离线一跳查询（`tkb kg expand`）与 `tkb kg sync-neo4j` 幂等同步（含撤销审核后回收与并发 epoch 锁）；先 30~50 条精品打通，后扩至 150~200 条。 | 重复同步前后计数一致；未审断言或引用草稿来源断言为 0；撤销审核后 Neo4j 同步清理；`compose.yaml` 锁定 `neo4j:5.26-community`。 |
+| **PR-7（联合查询与答辩证据包）**<br>`work/tkb-03b-joint-query-and-pack` | **待处理** | 图谱扩展 + 双路检索联合查询（`tkb kg query`，显式标注 `backend=neo4j\|sqlite`）、`tkb report export`、锁版重建指南与端到端答辩核查案例。 | 干净环境按文档可复现；`tkb audit --strict` 对 `docs/results/` 静态合规全绿；覆盖标准、OA 与实测曲线复核案例。 |
 
 ---
 

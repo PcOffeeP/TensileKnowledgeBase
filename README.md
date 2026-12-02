@@ -4,6 +4,11 @@
 
 完整架构设计、SQLite 12+1 表契约与分阶段验收标准见 **[docs/DESIGN.md](docs/DESIGN.md)**；当前任务进度与下一步计划见 **[docs/TODO.md](docs/TODO.md)**；协作边界与安全红线见 **[AGENTS.md](AGENTS.md)**。
 
+## 当前进展概览
+
+- **代码主线（PR #1–#8 已合入 `main`）**：已完成 Stage 0 骨架与 PR 协作流（PR #1）、PR-1 底座加固与离线 CI（PR #2）、PR-2 视觉导入与人工复核（PR #3）、PR-3 标量隔离与公开曲线特征引擎（PR #4）、PR-4 标准摘要与 OA 论文切块（PR #5）、PR-5 双路混合检索与源级 `Recall@5` 评测（PR #6）、工作树零残留自检治理（PR #7）以及 PR-6 五类实体图谱与 Neo4j 5.26 幂等回收同步（PR #8）；剩余最后 1 个代码里程碑 **PR-7**（`tkb kg query` 联合查询与 `tkb report export` 答辩证据包）。
+- **本机主库真实数据进度**：`var/tensile_kb.db` 已完成实验域真实数据入库——视觉基线 **175 条**（110 真实 + 65 Blender 合成）、工艺标量表 **188 组**（`zenodo.16815549`，严格隔离在 `scalar_benchmarks`）、公开实测曲线 **55 条**（19 条 `zenodo.15462543` + 36 条 FRADDCO），累计 73 条 `auto_flag`、`paired_self_test = 0`、`human_verdict = 0`，`tkb audit --strict` 14/14 通过；知识域与图谱域（9 条标准人工转正、40+ 篇 OA 论文归集入库、15–30 题真实 BGE-M3 评测与 30–50→150–200 条精品三元组审核）待语料与人工核验收口。
+
 ---
 
 ## 目录结构
@@ -18,13 +23,13 @@ TensileKnowledgeBase/
 ├── data/
 │   ├── kg/kg_seed.example.yaml    # 36 条待核验标准断言全量快照
 │   ├── standards/                 # 人工整理的标准核心判据摘要 YAML（严禁存放受版权保护的标准全文 PDF）
-│   ├── eval/                      # 检索评测问题集与标准答案出处（Stage 2 填充）
+│   ├── eval/                      # 检索评测问题集模板（eval_set.example.yaml）与正式黄金评测集目录
 │   └── raw/                       # 本地原始公开曲线与 OA 论文缓存目录（已被 Git 忽略）
 ├── docs/
-│   ├── DESIGN.md                  # 初步整体架构设计方案与表结构契约
+│   ├── DESIGN.md                  # 整体架构设计方案、表结构契约与实施路线
 │   └── TODO.md                    # 阶段任务台账
 ├── src/tensile_kb/
-│   ├── cli.py                     # `tkb` 命令行入口 (init-db / doctor / schema-info / audit / ingest / review / index / search / eval)
+│   ├── cli.py                     # `tkb` 命令行入口 (init-db / doctor / schema-info / audit / ingest / review / index / search / eval / kg)
 │   ├── audit.py                   # 只读全库不变量与 docs/results 合规审计器
 │   ├── review.py                  # 只读复核队列查询（隔离合成样本）与人工裁决追加写入
 │   ├── config.py                  # 配置、外部只读源与产物写路径白名单守卫
@@ -34,6 +39,7 @@ TensileKnowledgeBase/
 │   ├── kg/                        # 契约、SQLite 审核投影、Neo4j 同步
 │   ├── retrieval/                 # 术语保护 BM25 + Chroma/BGE-M3 双路检索、RRF 融合、原子 generation 索引与源级 Recall@5 评测
 │   ├── ingest/
+│   │   ├── dataset_batch.py       # 数据集与导入批次事务登记辅助
 │   │   ├── visual_csv.py          # 28 列真实/合成视觉 CSV 只读导入与 6 类自动提醒生成
 │   │   ├── scalar_table.py        # 工艺-标量性能表隔离导入器（仅写 scalar_benchmarks）
 │   │   └── curves.py              # 公开拉伸曲线归一化入库与复核标记生成
@@ -55,6 +61,7 @@ TensileKnowledgeBase/
 │   ├── test_curves_and_scalar.py
 │   ├── test_sources_and_chunking.py
 │   ├── test_hybrid_rag_and_eval.py
+│   ├── test_kg_and_neo4j.py
 │   └── test_pr_workflow.py
 └── var/                           # 运行时主库 (tensile_kb.db) 与可重建索引目录（已被 Git 忽略）
 ```
@@ -70,7 +77,7 @@ cd TensileKnowledgeBase
 uv sync --extra dev
 ```
 
-*(后续进入曲线处理、混合检索或 Neo4j 同步阶段时，可按需追加 `--extra curves`、`--extra rag`、`--extra kg`。)*
+*(按需启用曲线处理、混合检索或 Neo4j 同步能力时，可追加 `--extra curves`、`--extra rag`、`--extra kg`。)*
 
 ### 2. 初始化 SQLite 唯一事实主库、导入视觉基线、复核与审计
 
