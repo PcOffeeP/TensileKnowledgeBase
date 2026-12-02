@@ -29,8 +29,17 @@ def compute_experiment_evidence_sha256(conn, record_id: str) -> str | None:
     vis = conn.execute(
         "SELECT * FROM visual_samples WHERE record_id=?", (record_id,)
     ).fetchone()
+    # Select stable mechanical evidence fields only; exclude storage path normalized_channels_path
+    # so rebuilding identical normalized channels into a new batch path preserves the fingerprint.
     crv = conn.execute(
-        "SELECT * FROM curve_records WHERE record_id=?", (record_id,)
+        """SELECT curve_id, record_id, data_modality, source_file_rel, source_sheet,
+                  file_sha256, point_count, stress_convention, strain_method,
+                  slope_is_apparent_crosshead, normalized_channels_sha256, slope_point_count,
+                  linear_slope_mpa, linear_r2, slope_strain_range_json, peak_stress_mpa,
+                  strain_at_peak, load_drop_count, max_drop_ratio, extractor_version,
+                  feature_params_json, rule_status
+           FROM curve_records WHERE record_id=?""",
+        (record_id,),
     ).fetchone()
     payload = {
         "experiment_record": dict(rec),

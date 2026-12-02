@@ -87,7 +87,7 @@ def _find_supporting_chunks(
     return matched
 
 
-def _check_evidence(conn, a) -> str | None:
+def _check_evidence(conn, a) -> None:
     approved = a.review_status == "human_approved"
     if a.experiment_record_id:
         row = conn.execute(
@@ -105,6 +105,11 @@ def _check_evidence(conn, a) -> str | None:
                 f"{a.assertion_id}: experiment_evidence_sha256 does not match current record"
             )
         if approved:
+            if a.qualifiers.experiment_evidence_sha256 != current_sha:
+                raise ValueError(
+                    f"{a.assertion_id}: human_approved experimental_observation requires matching "
+                    "qualifiers.experiment_evidence_sha256"
+                )
             latest_review = conn.execute(
                 """SELECT evidence_json FROM validity_reviews
                    WHERE record_id=? AND entry_kind='human_verdict'
@@ -122,8 +127,7 @@ def _check_evidence(conn, a) -> str | None:
                     f"{a.assertion_id}: experiment record {a.experiment_record_id} human review is stale "
                     "for current record contents"
                 )
-            return current_sha
-        return None
+        return
     source = conn.execute(
         """SELECT * FROM knowledge_sources WHERE source_id=? AND source_kind=?
         AND (source_kind!='standard_summary' OR fulltext_allowed=0)""",
@@ -142,7 +146,6 @@ def _check_evidence(conn, a) -> str | None:
         chunk_id=chunk,
     ):
         raise ValueError(f"{a.assertion_id}: missing supporting retrieval chunk for evidence quote")
-    return None
 
 
 def _upsert(conn, table, key, values, json_fields):
@@ -186,12 +189,9 @@ def import_kg_snapshot(db_path, file_path) -> dict:
                 ("aliases", "properties"),
             )
         for a in snapshot.assertions:
-            bound_exp_sha = _check_evidence(conn, a)
+            _check_evidence(conn, a)
             row = a.model_dump(mode="json")
-            qualifiers = a.qualifiers.model_dump(mode="json", exclude_none=True)
-            if bound_exp_sha is not None:
-                qualifiers["experiment_evidence_sha256"] = bound_exp_sha
-            row["qualifiers"] = qualifiers
+            row["qualifiers"] = a.qualifiers.model_dump(mode="json", exclude_none=True)
             _upsert(conn, "kg_assertions", "assertion_id", row, ("qualifiers",))
         removed = {}
         for table, key, ids in [

@@ -139,6 +139,14 @@ class KGAssertionSeedContract(KGAssertionContract):
     def no_loop(self):
         if self.subject_id == self.object_id:
             raise ValueError("self-loop")
+        if (
+            self.assertion_kind == "experimental_observation"
+            and self.review_status == "human_approved"
+            and not self.qualifiers.experiment_evidence_sha256
+        ):
+            raise ValueError(
+                "human_approved experimental_observation requires qualifiers.experiment_evidence_sha256"
+            )
         return self
 
 

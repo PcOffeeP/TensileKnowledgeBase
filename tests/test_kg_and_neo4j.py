@@ -21,7 +21,7 @@ from tensile_kb.kg.neo4j_sync import sync_neo4j
 from tensile_kb.kg.schema import KGSnapshotContract
 from tensile_kb.kg.store import expand_kg, fetch_approved_kg_snapshot, import_kg_snapshot
 from tensile_kb.knowledge.sources import ingest_standards
-from tensile_kb.review import record_human_verdict
+from tensile_kb.review import compute_experiment_evidence_sha256, record_human_verdict
 
 SEED = Path("data/kg/kg_seed.example.yaml")
 STANDARDS = Path("data/standards/standards_seed.yaml")
@@ -244,13 +244,13 @@ class _FakeTx:
 
 
 class FakeDriver:
-    """Interpret the managed Cypher subset with per-state-node locks and external-edge tracking."""
+    """Interpret the managed Cypher subset with per-state-node locks and typed node/edge models."""
 
     def __init__(self, *, before_write=None, after_state_lock=None):
         self.nodes = {}
+        self.node_labels = {}
         self.edges = set()
-        self.external_edges = set()
-        self.detached_nodes = {}
+        self.external_edges = []
         self.constraints = set()
         self.sync_states = {}
         self.before_write = before_write
@@ -258,10 +258,18 @@ class FakeDriver:
         self._meta_lock = threading.Lock()
         self._state_locks: dict[str, threading.Lock] = {}
 
-    def add_external_edge(self, external_id: str, rel: str, target_key: tuple[str, str]) -> None:
+    def add_external_edge(
+        self,
+        src: tuple[str, str] | str,
+        rel: str,
+        dst: tuple[str, str],
+        props: dict | None = None,
+    ) -> None:
         with self._meta_lock:
-            assert target_key in self.nodes, f"missing target node {target_key}"
-            self.external_edges.add((external_id, rel, target_key))
+            assert dst in self.nodes, f"missing target node {dst}"
+            if isinstance(src, tuple):
+                assert src in self.nodes, f"missing source node {src}"
+            self.external_edges.append((src, rel, dst, dict(props or {})))
 
     def _get_state_lock(self, uid: str) -> threading.Lock:
         with self._meta_lock:
@@ -301,9 +309,9 @@ class FakeDriver:
             with self._meta_lock:
                 if tx.staged_nodes is not None:
                     self.nodes = tx.staged_nodes
+                    self.node_labels = tx.staged_detached
                     self.edges = tx.staged_edges
                     self.external_edges = tx.staged_external_edges
-                    self.detached_nodes = tx.staged_detached
                     self.sync_states = tx.staged_states
             return result
         finally:
@@ -314,7 +322,7 @@ class FakeDriver:
     def _has_any_edge(self, tx: _FakeTx, key: tuple[str, str]) -> bool:
         if any(e[2] == key or ("TKBAssertion", e[0]) == key for e in tx.staged_edges):
             return True
-        return any(ext[2] == key for ext in tx.staged_external_edges)
+        return any(ext[2] == key or ext[0] == key for ext in tx.staged_external_edges)
 
     def _run_tx(self, tx: _FakeTx, statement, **params):
         q = " ".join(statement.split())
@@ -332,9 +340,9 @@ class FakeDriver:
             tx.held_locks.add(uid)
             with self._meta_lock:
                 tx.staged_nodes = deepcopy(self.nodes)
+                tx.staged_detached = deepcopy(self.node_labels)
                 tx.staged_edges = self.edges.copy()
-                tx.staged_external_edges = self.external_edges.copy()
-                tx.staged_detached = deepcopy(self.detached_nodes)
+                tx.staged_external_edges = deepcopy(self.external_edges)
                 tx.staged_states = deepcopy(self.sync_states)
                 tx.staged_states.setdefault(
                     uid,
@@ -350,12 +358,18 @@ class FakeDriver:
                 state["epoch"] = params["expected_epoch"] + 1
                 state["snapshot_sha256"] = params["snapshot_sha256"]
                 single_row = {"new_epoch": state["epoch"]}
-        elif "SET n = row" in q:
-            label = re.search(r"MERGE \(n:(\w+) \{uid: row.uid\}", q)[1]
+        elif "SET n = row, n.tkb_active = true" in q:
+            m = re.search(r"MERGE \(n:(TKB(\w+)) \{uid: row.uid\}\)", q)
+            assert m and "REMOVE n:TKBDetached" in q, q
+            id_label, active_label = m[1], m[2]
             with self._meta_lock:
-                assert label in self.constraints
+                assert id_label in self.constraints
             for row in params["rows"]:
-                tx.staged_nodes[label, row["uid"]] = row.copy()
+                key = (id_label, row["uid"])
+                tx.staged_nodes[key] = dict(row, tkb_active=True)
+                labels = tx.staged_detached.setdefault(key, {id_label})
+                labels.add(active_label)
+                labels.discard("TKBDetached")
         elif "UNWIND $rows AS row MATCH (a:TKBAssertion" in q and "DELETE r" in q:
             rel = re.search(r"\[r:(\w+)\]", q)[1]
             assert (
@@ -374,9 +388,13 @@ class FakeDriver:
                     and e[3] == ns
                 }
         elif "MERGE (a)-[r:" in q:
-            rel = re.search(r"MERGE \(a\)-\[r:(\w+)\]->\(n\)", q)[1]
+            m = re.search(
+                r"MERGE \(a\)-\[r:(\w+) \{tkb_managed: true, tkb_namespace: \$namespace\}\]->\(n\)",
+                q,
+            )
+            assert m, f"MERGE must include ownership properties to avoid claiming external edges: {q}"
+            rel = m[1]
             label = re.search(r"\(n:(\w+) \{uid:row.target\}", q)[1]
-            assert "SET r.tkb_managed = true, r.tkb_namespace = $namespace" in q
             ns = params["namespace"]
             for row in params["rows"]:
                 key = label, row["target"]
@@ -406,21 +424,26 @@ class FakeDriver:
                     and not self._has_any_edge(tx, key)
                 ):
                     del tx.staged_nodes[key]
+                    tx.staged_detached.pop(key, None)
                     count += 1
         elif "REMOVE n:" in q and "SET n:TKBDetached" in q:
-            label = re.search(r"MATCH \(n:(\w+) \{tkb_namespace:\$namespace\}\)", q)[1]
+            m = re.search(r"MATCH \(n:(TKB(\w+)) \{tkb_namespace:\$namespace\}\)", q)
+            assert m and "coalesce(n.tkb_active, true) = true" in q, q
+            id_label, active_label = m[1], m[2]
+            assert f"REMOVE n:{active_label} " in q and f"REMOVE n:{id_label}" not in q, q
             ns = params["namespace"]
             detached_n = 0
-            for key, node in tx.staged_nodes.copy().items():
+            for key, node in tx.staged_nodes.items():
                 if (
-                    key[0] == label
+                    key[0] == id_label
                     and node["tkb_namespace"] == ns
                     and key[1] not in params["uids"]
+                    and node.get("tkb_active", True)
                     and self._has_any_edge(tx, key)
                 ):
-                    del tx.staged_nodes[key]
-                    archived = dict(node, tkb_active=False)
-                    tx.staged_detached[key] = archived
+                    node["tkb_active"] = False
+                    tx.staged_detached[key].discard(active_label)
+                    tx.staged_detached[key].add("TKBDetached")
                     detached_n += 1
             single_row = {"n": detached_n}
         else:
@@ -552,6 +575,8 @@ def test_observation_and_literature(graph, origin, verdict):
             "INSERT INTO retrieval_chunks(chunk_id,source_id,chunk_index,origin_type,content,content_sha256,chunker_version) VALUES('chunk','paper',0,'manual_summary',?,?,'test')",
             (paper_text, "0" * 64),
         )
+    with sqlite_session(db, readonly=True) as c:
+        rec_sha = compute_experiment_evidence_sha256(c, "r")
     doc["assertions"] = [obs, claim]
     obs.update(
         assertion_kind="experimental_observation",
@@ -559,6 +584,7 @@ def test_observation_and_literature(graph, origin, verdict):
         source_id=None,
         experiment_record_id="r",
         record_origin=origin,
+        qualifiers={},
     )
     claim.update(
         assertion_kind="literature_claim",
@@ -566,6 +592,10 @@ def test_observation_and_literature(graph, origin, verdict):
         source_id="paper",
         qualifiers={"chunk_id": "chunk"},
     )
+    # Missing explicit experiment_evidence_sha256 on human_approved experimental_observation must fail.
+    with pytest.raises(ValueError, match="experiment_evidence_sha256"):
+        save()
+    obs["qualifiers"] = {"experiment_evidence_sha256": rec_sha}
     # Unreviewed experiment record (auto_flag only, no human_verdict) must be rejected on import.
     with pytest.raises(ValueError, match="lacks human review"):
         save()
@@ -1020,8 +1050,10 @@ def test_visual_csv_overwrite_invalidates_experiment_observation(tmp_path):
     import_visual_csv(db, real_csv=csv_path)
     rec1 = "ds_visual_real_v1::v1"
     rec2 = "ds_visual_real_v1::v2"
-    record_human_verdict(db, record_id=rec1, verdict=HumanVerdict.INVALID, reviewer="r1", rationale="slip")
-    record_human_verdict(db, record_id=rec2, verdict=HumanVerdict.INVALID, reviewer="r1", rationale="slip")
+    rev1 = record_human_verdict(db, record_id=rec1, verdict=HumanVerdict.INVALID, reviewer="r1", rationale="slip")
+    rev2 = record_human_verdict(db, record_id=rec2, verdict=HumanVerdict.INVALID, reviewer="r1", rationale="slip")
+    sha1 = json.loads(rev1["evidence_json"])["record_evidence_sha256"]
+    sha2 = json.loads(rev2["evidence_json"])["record_evidence_sha256"]
 
     kg_doc = {
         "entities": [
@@ -1039,6 +1071,7 @@ def test_visual_csv_overwrite_invalidates_experiment_observation(tmp_path):
                 "record_origin": "real_experiment",
                 "evidence_locator": "异常_未夹紧",
                 "evidence_quote": "v1 标注异常_未夹紧=是",
+                "qualifiers": {"experiment_evidence_sha256": sha1},
                 "review_status": "human_approved",
                 "reviewer": "r1",
             },
@@ -1052,6 +1085,7 @@ def test_visual_csv_overwrite_invalidates_experiment_observation(tmp_path):
                 "record_origin": "real_experiment",
                 "evidence_locator": "异常_未夹紧",
                 "evidence_quote": "v2 标注异常_未夹紧=是",
+                "qualifiers": {"experiment_evidence_sha256": sha2},
                 "review_status": "human_approved",
                 "reviewer": "r1",
             },
@@ -1075,14 +1109,167 @@ def test_visual_csv_overwrite_invalidates_experiment_observation(tmp_path):
     assert report["pruned_counts"]["assertions"] == 1
     assert [uid for lbl, uid in driver.nodes if lbl == "TKBAssertion"] == ["vis:obs_v2"]
 
-    # Adding a new human review on v1 without re-verifying/re-importing the KG assertion still keeps old obs_v1 hidden.
-    record_human_verdict(db, record_id=rec1, verdict=HumanVerdict.VALID, reviewer="r2", rationale="rechecked")
+    # Adding a new human review on v1 and re-importing the UNCHANGED YAML must fail (no auto-rebinding!).
+    rev1_new = record_human_verdict(
+        db, record_id=rec1, verdict=HumanVerdict.VALID, reviewer="r2", rationale="rechecked"
+    )
+    sha1_new = json.loads(rev1_new["evidence_json"])["record_evidence_sha256"]
+    assert sha1_new != sha1
+    with pytest.raises(ValueError, match="experiment_evidence_sha256 does not match"):
+        import_kg_snapshot(db, kg_path)
     assert [a["assertion_id"] for a in expand_kg(db, "夹持打滑")["assertions"]] == ["obs_v2"]
 
-    # Re-importing after re-verification re-binds the new evidence fingerprint and restores visibility.
+    # Only after updating the quote and binding the newly verified fingerprint does obs_v1 return.
     kg_doc["assertions"][0]["evidence_quote"] = "v1 更正后复核记录"
+    kg_doc["assertions"][0]["qualifiers"]["experiment_evidence_sha256"] = sha1_new
     import_kg_snapshot(db, dump(kg_path, kg_doc))
     assert [a["assertion_id"] for a in expand_kg(db, "夹持打滑")["assertions"]] == ["obs_v1", "obs_v2"]
+
+
+def test_curve_evidence_fingerprint_ignores_storage_path(tmp_path):
+    from tensile_kb.db.connection import init_database
+
+    db = tmp_path / "curve_fp.db"
+    init_database(db)
+    with sqlite_session(db) as c:
+        c.execute(
+            "INSERT INTO datasets(dataset_id,name,data_modality,origin) VALUES('ds_c','curve','public_curve_only','public_dataset')"
+        )
+        c.execute(
+            "INSERT INTO ingest_batches(batch_id,dataset_id,importer_version,status) VALUES('b1','ds_c','v1','succeeded')"
+        )
+        c.execute(
+            "INSERT INTO experiment_records(record_id,dataset_id,batch_id,source_record_id,data_modality,origin,material_class,strain_method) "
+            "VALUES('rec_c','ds_c','b1','s1','public_curve_only','public_dataset','高分子','dic_2d')"
+        )
+        c.execute(
+            "INSERT INTO curve_records(curve_id,record_id,data_modality,source_file_rel,file_sha256,point_count,"
+            "stress_convention,strain_method,normalized_channels_path,normalized_channels_sha256,slope_point_count,"
+            "linear_slope_mpa,linear_r2,slope_strain_range_json,peak_stress_mpa,strain_at_peak,load_drop_count,extractor_version) "
+            "VALUES('crv_1','rec_c','public_curve_only','s1.csv',?,10,'engineering','dic_2d','var/normalized_channels/b1/s1.csv',?,5,"
+            "3500.0,0.999,'[0.0005, 0.0025]',95.0,0.04,0,'v1')",
+            ("a" * 64, "b" * 64),
+        )
+    rev = record_human_verdict(db, record_id="rec_c", verdict=HumanVerdict.VALID, reviewer="r1", rationale="ok")
+    sha_before = json.loads(rev["evidence_json"])["record_evidence_sha256"]
+    kg_doc = {
+        "entities": [
+            {"entity_id": "ent_peek", "category": "material_process", "canonical_name": "PEEK"},
+            {"entity_id": "ent_peak", "category": "curve_feature", "canonical_name": "峰值应力"},
+        ],
+        "assertions": [
+            {
+                "assertion_id": "obs_crv",
+                "subject_id": "ent_peek",
+                "predicate": "exhibits_feature",
+                "object_id": "ent_peak",
+                "assertion_kind": "experimental_observation",
+                "experiment_record_id": "rec_c",
+                "record_origin": "public_dataset",
+                "evidence_locator": "peak_stress_mpa",
+                "evidence_quote": "peak_stress_mpa=95.0",
+                "qualifiers": {"experiment_evidence_sha256": sha_before},
+                "review_status": "human_approved",
+                "reviewer": "r1",
+            }
+        ],
+    }
+    import_kg_snapshot(db, dump(tmp_path / "curve_kg.yaml", kg_doc))
+    driver = FakeDriver()
+    sync_neo4j(db, driver=driver, namespace="crv")
+    assert len(expand_kg(db, "PEEK")["assertions"]) == 1
+
+    # Simulate rebuilding identical normalized channels into a new batch directory path.
+    with sqlite_session(db) as c:
+        c.execute(
+            "INSERT INTO ingest_batches(batch_id,dataset_id,importer_version,status) VALUES('b2','ds_c','v1','succeeded')"
+        )
+        c.execute("UPDATE experiment_records SET batch_id='b2' WHERE record_id='rec_c'")
+        c.execute(
+            "UPDATE curve_records SET normalized_channels_path='var/normalized_channels/b2/s1.csv' WHERE record_id='rec_c'"
+        )
+        sha_after = compute_experiment_evidence_sha256(c, "rec_c")
+    assert sha_after == sha_before
+    assert len(expand_kg(db, "PEEK")["assertions"]) == 1
+    assert sync_neo4j(db, driver=driver, namespace="crv")["pruned_counts"]["assertions"] == 0
+
+
+@pytest.mark.curves
+def test_curve_rebuild_new_batch_path_preserves_kg_visibility(tmp_path):
+    pytest.importorskip("numpy")
+    from tensile_kb.ingest.curves import import_curves
+
+    db = tmp_path / "curve_real.db"
+    in_dir = tmp_path / "curves_in"
+    in_dir.mkdir()
+    ch_dir = tmp_path / "channels"
+    curve_csv = in_dir / "peek_01.csv"
+    lines = ["strain,stress_mpa"] + [f"{i * 0.001:.4f},{i * 3.5:.4f}" for i in range(1, 21)]
+    curve_csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    cfg = dump(
+        tmp_path / "curve_cfg.yaml",
+        {
+            "dataset_id": "ds_curve_rebuild",
+            "name": "PEEK curve rebuild fixture",
+            "source_uri": "https://example.org/curve_rebuild",
+            "data_modality": "public_curve_only",
+            "origin": "public_dataset",
+            "file_glob": "*.csv",
+            "material_class": "高分子",
+            "stress_convention": "engineering",
+            "strain_method": "dic_2d",
+            "columns": {
+                "strain": {"source_column": "strain", "unit": "ratio"},
+                "stress_mpa": {"source_column": "stress_mpa", "unit": "MPa"},
+            },
+            "extraction": {"strain_range": [0.001, 0.01]},
+        },
+    )
+    import_curves(db, cfg, in_dir, channels_dir=ch_dir)
+    with sqlite_session(db, readonly=True) as c:
+        rec_id, path_before = c.execute(
+            "SELECT record_id, normalized_channels_path FROM curve_records"
+        ).fetchone()
+    rev = record_human_verdict(db, record_id=rec_id, verdict=HumanVerdict.VALID, reviewer="r1", rationale="ok")
+    sha_before = json.loads(rev["evidence_json"])["record_evidence_sha256"]
+    kg_doc = {
+        "entities": [
+            {"entity_id": "ent_peek", "category": "material_process", "canonical_name": "PEEK"},
+            {"entity_id": "ent_slope", "category": "curve_feature", "canonical_name": "线性段斜率"},
+        ],
+        "assertions": [
+            {
+                "assertion_id": "obs_rebuild",
+                "subject_id": "ent_peek",
+                "predicate": "exhibits_feature",
+                "object_id": "ent_slope",
+                "assertion_kind": "experimental_observation",
+                "experiment_record_id": rec_id,
+                "record_origin": "public_dataset",
+                "evidence_locator": "linear_slope_mpa",
+                "evidence_quote": "linear_slope_mpa=3500",
+                "qualifiers": {"experiment_evidence_sha256": sha_before},
+                "review_status": "human_approved",
+                "reviewer": "r1",
+            }
+        ],
+    }
+    import_kg_snapshot(db, dump(tmp_path / "rebuild_kg.yaml", kg_doc))
+    driver = FakeDriver()
+    sync_neo4j(db, driver=driver, namespace="crv_real")
+
+    # Delete the normalized artifact on disk and re-import the exact same file & config.
+    (db.parent / path_before).unlink()
+    import_curves(db, cfg, in_dir, channels_dir=ch_dir)
+    with sqlite_session(db, readonly=True) as c:
+        path_after = c.execute(
+            "SELECT normalized_channels_path FROM curve_records WHERE record_id=?", (rec_id,)
+        ).fetchone()[0]
+        sha_after = compute_experiment_evidence_sha256(c, rec_id)
+    assert path_after != path_before
+    assert sha_after == sha_before
+    assert [a["assertion_id"] for a in expand_kg(db, "PEEK")["assertions"]] == ["obs_rebuild"]
+    assert sync_neo4j(db, driver=driver, namespace="crv_real")["pruned_counts"]["assertions"] == 0
 
 
 def test_sync_prunes_owned_edges_and_preserves_external_edges(graph):
@@ -1092,19 +1279,47 @@ def test_sync_prunes_owned_edges_and_preserves_external_edges(graph):
     save()
     driver = FakeDriver()
     sync_neo4j(db, driver=driver, namespace="ns_ext")
-    target_entity = ("TKBEntity", f"ns_ext:{a['subject_id']}")
-    driver.add_external_edge("ext_app_node", "LINKS_TO", target_entity)
+    assertion_key = ("TKBAssertion", f"ns_ext:{a['assertion_id']}")
+    entity_key = ("TKBEntity", f"ns_ext:{a['subject_id']}")
 
-    # Revoke the last assertion referencing subject_id and re-sync.
+    # 1) Same-type, same-endpoint external edge (SUBJECT) must coexist without being claimed or deleted.
+    driver.add_external_edge(assertion_key, "SUBJECT", entity_key, props={"owner": "external_app"})
+    driver.add_external_edge("ext_app_node", "LINKS_TO", entity_key, props={"owner": "external_app"})
+    edge_count_before = len(driver.edges)
+    sync_neo4j(db, driver=driver, namespace="ns_ext")
+    assert len(driver.edges) == edge_count_before
+    assert len(driver.external_edges) == 2
+
+    # 2) Revoking the last assertion removes ONLY managed edges and retires nodes in-place without duplicating identity.
     a["review_status"] = "rejected"
     save()
     report = sync_neo4j(db, driver=driver, namespace="ns_ext")
-    assert report["pruned_counts"]["assertions"] == 1
     assert report["detached_counts"]["entities"] == 1
-    assert target_entity not in driver.nodes
-    assert target_entity in driver.detached_nodes
+    assert report["detached_counts"]["assertions"] == 1
     assert driver.edges == set()
-    assert ("ext_app_node", "LINKS_TO", target_entity) in driver.external_edges
+    assert driver.external_edges == [
+        (assertion_key, "SUBJECT", entity_key, {"owner": "external_app"}),
+        ("ext_app_node", "LINKS_TO", entity_key, {"owner": "external_app"}),
+    ]
+    assert "Entity" not in driver.node_labels[entity_key]
+    assert "TKBEntity" in driver.node_labels[entity_key]
+    assert driver.nodes[entity_key]["tkb_active"] is False
+
+    # Re-syncing while revoked is idempotent (detached_counts == 0).
+    assert sync_neo4j(db, driver=driver, namespace="ns_ext")["detached_counts"]["entities"] == 0
+
+    # 3) Re-approving restores the EXACT same node in-place (no duplicate UID node); external edge stays attached.
+    a["review_status"] = "human_approved"
+    save()
+    sync_neo4j(db, driver=driver, namespace="ns_ext")
+    assert sum(1 for k in driver.nodes if k == entity_key) == 1
+    assert "Entity" in driver.node_labels[entity_key]
+    assert "TKBDetached" not in driver.node_labels[entity_key]
+    assert driver.nodes[entity_key]["tkb_active"] is True
+    assert driver.external_edges == [
+        (assertion_key, "SUBJECT", entity_key, {"owner": "external_app"}),
+        ("ext_app_node", "LINKS_TO", entity_key, {"owner": "external_app"}),
+    ]
 
 
 @pytest.mark.neo4j
@@ -1120,6 +1335,10 @@ def test_live_projection(graph):
     save()
     namespace = "test_" + uuid4().hex
     state_uid = f"{namespace}:__sync_state__"
+    ext_node_uid = f"ext_app_{uuid4().hex}"
+    ext_entity_uid = f"{namespace}:{doc['assertions'][0]['subject_id']}"
+    ext_assertion_uid = f"{namespace}:{doc['assertions'][1]['assertion_id']}"
+    ext_assertion_sub_uid = f"{namespace}:{doc['assertions'][1]['subject_id']}"
     with neo.GraphDatabase.driver(
         os.getenv("NEO4J_URI", "bolt://127.0.0.1:7687"),
         auth=(os.getenv("NEO4J_USER", "neo4j"), os.getenv("NEO4J_PASSWORD", "tensile_kb_local")),
@@ -1157,8 +1376,6 @@ def test_live_projection(graph):
 
             import time
 
-            ext_node_uid = f"ext_app_{uuid4().hex}"
-            ext_entity_uid = f"{namespace}:{doc['assertions'][0]['subject_id']}"
             tx_tag = f"tx_a_{uuid4().hex}"
 
             with (
@@ -1223,33 +1440,63 @@ def test_live_projection(graph):
                     == 0
                 )
 
-            # Live external relationship preservation regression: attach an external edge to a managed entity,
-            # clear all assertions in the namespace, and verify owned edges are removed while external edges survive.
+            # Live external relationship coexistence + revoke/restore in-place regression:
+            # 1) Attach an unmanaged same-type SUBJECT edge and an ExternalApp edge.
             with driver.session(database="neo4j") as session:
                 session.run(
                     "MATCH (e:TKBEntity {uid:$euid}) "
-                    "CREATE (ext:ExternalApp {uid:$xuid})-[:EXTERNAL_LINK]->(e)",
+                    "CREATE (ext:ExternalApp {uid:$xuid})-[:EXTERNAL_LINK {owner:'ext'}]->(e)",
                     euid=ext_entity_uid,
                     xuid=ext_node_uid,
                 ).consume()
-            doc.update(entities=[], assertions=[])
-            save()
-            ext_report = sync_neo4j(db, driver=driver, namespace=namespace)
-            assert ext_report["detached_counts"]["entities"] == 1
+                session.run(
+                    "MATCH (a:TKBAssertion {uid:$auid}), (s:TKBEntity {uid:$suid}) "
+                    "CREATE (a)-[:SUBJECT {owner:'ext'}]->(s)",
+                    auid=ext_assertion_uid,
+                    suid=ext_assertion_sub_uid,
+                ).consume()
+            # Re-sync twice: managed edge coexists with unmanaged SUBJECT edge without duplicating.
+            sync_neo4j(db, driver=driver, namespace=namespace)
+            sync_neo4j(db, driver=driver, namespace=namespace)
             with driver.session(database="neo4j") as session:
                 assert (
                     session.run(
-                        "MATCH (e:TKBEntity {uid:$euid}) RETURN count(e) AS n",
+                        "MATCH (:TKBAssertion {uid:$auid})-[r:SUBJECT]->(:TKBEntity {uid:$suid}) "
+                        "RETURN count(r) AS n",
+                        auid=ext_assertion_uid,
+                        suid=ext_assertion_sub_uid,
+                    ).single()["n"]
+                    == 2
+                )
+            # 2) Revoke all assertions: owned edges are deleted, external edges survive, endpoints retire in-place.
+            saved_doc = deepcopy(doc)
+            doc.update(entities=[], assertions=[])
+            save()
+            ext_report = sync_neo4j(db, driver=driver, namespace=namespace)
+            assert ext_report["detached_counts"]["entities"] >= 1
+            with driver.session(database="neo4j") as session:
+                assert (
+                    session.run(
+                        "MATCH (e:Entity {uid:$euid}) RETURN count(e) AS n",
                         euid=ext_entity_uid,
                     ).single()["n"]
                     == 0
                 )
                 assert (
                     session.run(
-                        "MATCH (:ExternalApp {uid:$xuid})-[r:EXTERNAL_LINK]->(e:TKBDetached {uid:$euid}) "
+                        "MATCH (:ExternalApp {uid:$xuid})-[r:EXTERNAL_LINK {owner:'ext'}]->(e:TKBEntity:TKBDetached {uid:$euid}) "
                         "RETURN count(r) AS n",
                         xuid=ext_node_uid,
                         euid=ext_entity_uid,
+                    ).single()["n"]
+                    == 1
+                )
+                assert (
+                    session.run(
+                        "MATCH (:TKBAssertion:TKBDetached {uid:$auid})-[r:SUBJECT {owner:'ext'}]->(:TKBEntity:TKBDetached {uid:$suid}) "
+                        "RETURN count(r) AS n",
+                        auid=ext_assertion_uid,
+                        suid=ext_assertion_sub_uid,
                     ).single()["n"]
                     == 1
                 )
@@ -1259,6 +1506,27 @@ def test_live_projection(graph):
                         ns=namespace,
                     ).single()["n"]
                     == 0
+                )
+            # 3) Restore assertions: retired endpoint reactivates in-place (still 1 node with external edge attached).
+            doc.update(saved_doc)
+            save()
+            sync_neo4j(db, driver=driver, namespace=namespace)
+            with driver.session(database="neo4j") as session:
+                assert (
+                    session.run(
+                        "MATCH (e:TKBEntity {uid:$euid}) RETURN count(e) AS n",
+                        euid=ext_entity_uid,
+                    ).single()["n"]
+                    == 1
+                )
+                assert (
+                    session.run(
+                        "MATCH (:ExternalApp {uid:$xuid})-[:EXTERNAL_LINK {owner:'ext'}]->(e:Entity:TKBEntity {uid:$euid}) "
+                        "WHERE e.tkb_active = true AND NOT e:TKBDetached RETURN count(e) AS n",
+                        xuid=ext_node_uid,
+                        euid=ext_entity_uid,
+                    ).single()["n"]
+                    == 1
                 )
         finally:
             doc.update(entities=[], assertions=[])

@@ -110,11 +110,12 @@ def _project(tx, snapshot, namespace, expected_epoch: int, snapshot_sha256: str)
             rows.append(dict(props, uid=f"{namespace}:{item[key]}", tkb_namespace=namespace))
         expected[group] = [row["uid"] for row in rows]
         tx.run(
-            f"UNWIND $rows AS row MERGE (n:TKB{label} {{uid: row.uid}}) SET n = row, n:{label}",
+            f"UNWIND $rows AS row MERGE (n:TKB{label} {{uid: row.uid}}) "
+            f"SET n = row, n.tkb_active = true, n:{label} REMOVE n:TKBDetached",
             rows=rows,
         ).consume()
     for rel, label, key in _EDGES:
-        # Only manage relationships explicitly owned by this namespace; leave external edges intact.
+        # Match ownership properties inside MERGE so same-type external edges are never claimed.
         rows = [
             {
                 "uid": f"{namespace}:{a['assertion_id']}",
@@ -132,8 +133,7 @@ def _project(tx, snapshot, namespace, expected_epoch: int, snapshot_sha256: str)
         ).consume()
         tx.run(
             f"""UNWIND $rows AS row MATCH (a:TKBAssertion {{uid:row.uid}}), (n:TKB{label} {{uid:row.target}})
-            MERGE (a)-[r:{rel}]->(n)
-            SET r.tkb_managed = true, r.tkb_namespace = $namespace""",
+            MERGE (a)-[r:{rel} {{tkb_managed: true, tkb_namespace: $namespace}}]->(n)""",
             rows=rows,
             namespace=namespace,
         ).consume()
@@ -159,12 +159,12 @@ def _project(tx, snapshot, namespace, expected_epoch: int, snapshot_sha256: str)
             uids=expected[group],
         ).consume()
         pruned[group] = del_summary.counters.nodes_deleted
-        # 3) If external relationships remain on a stale node, preserve the node and external edges
-        #    while retiring it from active projection labels.
+        # 3) If external relationships remain on a stale node, keep its typed identity label TKB{label}
+        #    so re-approval restores the same node in-place, while removing active projection label :{label}.
         det_record = tx.run(
             f"""MATCH (n:TKB{label} {{tkb_namespace:$namespace}})
-            WHERE NOT n.uid IN $uids AND EXISTS {{ (n)-[]-() }}
-            REMOVE n:TKB{label}, n:{label}
+            WHERE NOT n.uid IN $uids AND coalesce(n.tkb_active, true) = true AND EXISTS {{ (n)-[]-() }}
+            REMOVE n:{label}
             SET n:TKBDetached, n.tkb_active = false
             RETURN count(n) AS n""",
             namespace=namespace,
