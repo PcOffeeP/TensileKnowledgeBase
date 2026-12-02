@@ -35,7 +35,7 @@
 **状态：** 进行中（实验域原始数据已入库；知识域与图谱域待语料与人工核验）
 
 #### 待完成项
-- [ ] **复核与质检（PR-2 / PR-3 后续）**：对已入库的 175 条视觉基线（61 条真实 `auto_flag`）与 55 条公开实测曲线（4 条 `curve_insufficient_fit_points`）开展人工复核抽检（记录 `human_verdict`），并按需归档实测曲线逐文件质检报告。
+- [ ] **复核与质检（PR-2 / PR-3 后续）**：对已入库的 175 条视觉基线（61 条真实 `auto_flag`）与 55 条公开实测曲线（4 条 `curve_insufficient_fit_points`）开展人工复核抽检（记录 `human_verdict`），并补齐实测曲线逐文件质检报告（当前尚未生成归档）。
 - [ ] **标准转正与 OA 文献入库（PR-4 后续）**：人工核对 [data/standards/standards_seed.yaml](../data/standards/standards_seed.yaml) 9 条标准版本/年份并填写 `reviewer`/`reviewed_at` 转正；归集 40+ 篇 OA 论文 PDF（或通过 `config/sources.local.yaml` 的 `oa_papers_extra_dirs` 只读挂载），登记 DOI/许可清单，安装 `--extra rag` 后入库并抽检三线表切块质量。
 - [ ] **真实混合检索评测（PR-5 后续）**：编制 15~30 道人工黄金评测题，在真实转正标准 + 40+ 篇 OA 语料上运行真实 BGE-M3 `dense / bm25 / hybrid` 三路 `Recall@5` 评测并归档至 `docs/results/`。
 - [ ] **精品图谱审核与 Neo4j 容器实测（PR-6 后续）**：基于 [data/kg/kg_seed.example.yaml](../data/kg/kg_seed.example.yaml) 人工逐条核对转正首批 30~50 条精品三元组（终态扩至 150~200 条），安装 `--extra kg` 并启动本地 Docker `neo4j:5.26-community` 完成真实同步与撤销回收联测。
@@ -103,7 +103,8 @@
 
 #### 完成标准
 - [x] 合成夹具在 `core-dev`（无 numpy/openpyxl）与 `curves-dev` 双环境下全绿；`crosshead`/`load_only`/标量零串表/人工裁决与 KG 引用保护/回滚零孤立文件验证通过。
-- [x] 本机主库完成 188 组标量与 55 条公开实测曲线入库且 `tkb audit --strict` 14/14 全绿（后续人工复核与可选逐文件质检归档并入上方收口清单）。
+- [x] 本机主库完成 188 组标量与 55 条公开实测曲线入库且 `tkb audit --strict` 14/14 全绿。
+- [ ] 生成并归档实测曲线逐文件质检报告，并完成复核队列人工抽检裁决（当前尚未生成报告、`human_verdict = 0`）。
 
 ---
 
