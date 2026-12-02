@@ -863,6 +863,27 @@ def test_yaml_date_entity_properties_roundtrip_and_invalid_type(graph, tmp_path)
     with pytest.raises(ValueError, match="mapping keys must be strings"):
         import_kg_snapshot(db, non_str_path)
 
+    # Top-level or nested keys colliding after whitespace trimming ("code" vs "code ") must be rejected.
+    padded_yaml = yaml.safe_dump(doc, allow_unicode=True).replace(
+        "canonical_name: GB/T 228.1\n",
+        'canonical_name: GB/T 228.1\n  properties:\n    code: original\n    "code ": replacement\n',
+        1,
+    )
+    padded_path = tmp_path / "padded_keys.yaml"
+    padded_path.write_text(padded_yaml, encoding="utf-8")
+    with pytest.raises(ValueError, match="conflicting entity property key"):
+        import_kg_snapshot(db, padded_path)
+
+    nested_padded_yaml = yaml.safe_dump(doc, allow_unicode=True).replace(
+        "canonical_name: GB/T 228.1\n",
+        'canonical_name: GB/T 228.1\n  properties:\n    nested:\n      code: original\n      "code ": replacement\n',
+        1,
+    )
+    nested_padded_path = tmp_path / "nested_padded_keys.yaml"
+    nested_padded_path.write_text(nested_padded_yaml, encoding="utf-8")
+    with pytest.raises(ValueError, match="conflicting entity property key"):
+        import_kg_snapshot(db, nested_padded_path)
+
     # Non-finite float or non-JSON-serializable value must fail contract validation cleanly.
     bad = deepcopy(doc)
     bad["entities"][0]["properties"] = {"bad_num": float("nan")}
@@ -926,7 +947,13 @@ def test_live_projection(graph):
             err_a: list[Exception] = []
             a_started = threading.Event()
 
-            with driver.session(database="neo4j") as sb, driver.session(database="neo4j") as sa:
+            import time
+
+            with (
+                driver.session(database="neo4j") as sb,
+                driver.session(database="neo4j") as sa,
+                driver.session(database="neo4j") as sobs,
+            ):
                 tx_b = sb.begin_transaction()
                 try:
                     sync_mod._project(
@@ -952,6 +979,20 @@ def test_live_projection(graph):
                     t_a = threading.Thread(target=run_tx_a)
                     t_a.start()
                     assert a_started.wait(timeout=5)
+                    deadline = time.monotonic() + 5.0
+                    a_blocked = False
+                    while time.monotonic() < deadline:
+                        rows = sobs.run(
+                            "SHOW TRANSACTIONS YIELD status, currentQuery "
+                            "WHERE status STARTS WITH 'Blocked' "
+                            "  AND currentQuery CONTAINS 'TKBSyncState' "
+                            "RETURN status"
+                        ).data()
+                        if rows:
+                            a_blocked = True
+                            break
+                        time.sleep(0.05)
+                    assert a_blocked, "expected Neo4j server to report tx_a blocked on TKBSyncState lock"
                     tx_b.commit()
                     t_a.join(timeout=10)
                 except Exception:

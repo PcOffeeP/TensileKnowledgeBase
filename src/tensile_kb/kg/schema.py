@@ -18,11 +18,18 @@ def _validate_property_value(value: Any) -> None:
     if isinstance(value, float) and not math.isfinite(value):
         raise ValueError(f"non-finite float in entity properties: {value!r}")
     if isinstance(value, dict):
+        seen_stripped: set[str] = set()
         for k, v in value.items():
             if not isinstance(k, str):
                 raise TypeError(
                     f"entity properties mapping keys must be strings, got {type(k).__name__}: {k!r}"
                 )
+            stripped = k.strip()
+            if stripped in seen_stripped:
+                raise ValueError(
+                    f"conflicting entity property key after whitespace trimming: {k!r}"
+                )
+            seen_stripped.add(stripped)
             _validate_property_value(v)
     elif isinstance(value, (list, tuple, set)):
         for item in value:
@@ -92,9 +99,11 @@ class KGQualifierContract(ContractBase):
 
 
 class KGEntitySeedContract(KGEntityContract):
-    @field_validator("properties", mode="after")
+    @field_validator("properties", mode="before")
     @classmethod
-    def normalize_json_properties(cls, value: dict[str, Any]) -> dict[str, Any]:
+    def normalize_json_properties(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
         try:
             _validate_property_value(value)
             dumped = _JSON_DICT_ADAPTER.dump_python(value, mode="json")
