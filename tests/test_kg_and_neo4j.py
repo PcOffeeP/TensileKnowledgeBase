@@ -1,3 +1,4 @@
+import csv
 import json
 import re
 import sys
@@ -15,6 +16,7 @@ from typer.testing import CliRunner
 from tensile_kb.cli import app
 from tensile_kb.db.connection import sqlite_session
 from tensile_kb.domain.enums import HumanVerdict
+from tensile_kb.ingest.visual_csv import import_visual_csv
 from tensile_kb.kg.neo4j_sync import sync_neo4j
 from tensile_kb.kg.schema import KGSnapshotContract
 from tensile_kb.kg.store import expand_kg, fetch_approved_kg_snapshot, import_kg_snapshot
@@ -233,6 +235,8 @@ class _FakeTx:
         self.held_locks: set[str] = set()
         self.staged_nodes = None
         self.staged_edges = None
+        self.staged_external_edges = None
+        self.staged_detached = None
         self.staged_states = None
 
     def run(self, statement, **params):
@@ -240,17 +244,24 @@ class _FakeTx:
 
 
 class FakeDriver:
-    """Interpret the managed Cypher subset with per-state-node exclusive write locks."""
+    """Interpret the managed Cypher subset with per-state-node locks and external-edge tracking."""
 
     def __init__(self, *, before_write=None, after_state_lock=None):
         self.nodes = {}
         self.edges = set()
+        self.external_edges = set()
+        self.detached_nodes = {}
         self.constraints = set()
         self.sync_states = {}
         self.before_write = before_write
         self.after_state_lock = after_state_lock
         self._meta_lock = threading.Lock()
         self._state_locks: dict[str, threading.Lock] = {}
+
+    def add_external_edge(self, external_id: str, rel: str, target_key: tuple[str, str]) -> None:
+        with self._meta_lock:
+            assert target_key in self.nodes, f"missing target node {target_key}"
+            self.external_edges.add((external_id, rel, target_key))
 
     def _get_state_lock(self, uid: str) -> threading.Lock:
         with self._meta_lock:
@@ -291,6 +302,8 @@ class FakeDriver:
                 if tx.staged_nodes is not None:
                     self.nodes = tx.staged_nodes
                     self.edges = tx.staged_edges
+                    self.external_edges = tx.staged_external_edges
+                    self.detached_nodes = tx.staged_detached
                     self.sync_states = tx.staged_states
             return result
         finally:
@@ -298,10 +311,16 @@ class FakeDriver:
                 self._get_state_lock(uid).release()
             tx.held_locks.clear()
 
+    def _has_any_edge(self, tx: _FakeTx, key: tuple[str, str]) -> bool:
+        if any(e[2] == key or ("TKBAssertion", e[0]) == key for e in tx.staged_edges):
+            return True
+        return any(ext[2] == key for ext in tx.staged_external_edges)
+
     def _run_tx(self, tx: _FakeTx, statement, **params):
         q = " ".join(statement.split())
         count = 0
         single_row = None
+        assert "DETACH DELETE" not in q, "DETACH DELETE would destroy external relationships"
         if "MERGE (s:TKBSyncState" in q:
             assert "SET s._tkb_lock = true" in q and "REMOVE s._tkb_lock" in q
             assert "WHERE s.epoch" not in q, "must acquire write lock before checking epoch"
@@ -314,6 +333,8 @@ class FakeDriver:
             with self._meta_lock:
                 tx.staged_nodes = deepcopy(self.nodes)
                 tx.staged_edges = self.edges.copy()
+                tx.staged_external_edges = self.external_edges.copy()
+                tx.staged_detached = deepcopy(self.detached_nodes)
                 tx.staged_states = deepcopy(self.sync_states)
                 tx.staged_states.setdefault(
                     uid,
@@ -335,39 +356,75 @@ class FakeDriver:
                 assert label in self.constraints
             for row in params["rows"]:
                 tx.staged_nodes[label, row["uid"]] = row.copy()
-        elif "DELETE r" in q:
+        elif "UNWIND $rows AS row MATCH (a:TKBAssertion" in q and "DELETE r" in q:
             rel = re.search(r"\[r:(\w+)\]", q)[1]
-            assert "old.uid <> row.target" in q and "row.target IS NULL" in q
+            assert (
+                "r.tkb_managed = true" in q
+                and "r.tkb_namespace = $namespace" in q
+                and "old.uid <> row.target" in q
+                and "row.target IS NULL" in q
+            )
+            ns = params["namespace"]
             for row in params["rows"]:
                 tx.staged_edges -= {
                     e
                     for e in tx.staged_edges
-                    if e[:2] == (row["uid"], rel) and e[2][1] != row["target"]
+                    if e[:2] == (row["uid"], rel)
+                    and e[2][1] != row["target"]
+                    and e[3] == ns
                 }
-        elif "MERGE (a)-[:" in q:
-            rel = re.search(r"MERGE \(a\)-\[:(\w+)\]->\(n\)", q)[1]
+        elif "MERGE (a)-[r:" in q:
+            rel = re.search(r"MERGE \(a\)-\[r:(\w+)\]->\(n\)", q)[1]
             label = re.search(r"\(n:(\w+) \{uid:row.target\}", q)[1]
+            assert "SET r.tkb_managed = true, r.tkb_namespace = $namespace" in q
+            ns = params["namespace"]
             for row in params["rows"]:
                 key = label, row["target"]
                 if key in tx.staged_nodes and ("TKBAssertion", row["uid"]) in tx.staged_nodes:
-                    tx.staged_edges.add((row["uid"], rel, key))
-        else:
-            m = re.fullmatch(
-                r"MATCH \(n:(\w+) \{tkb_namespace:\$namespace\}\) WHERE NOT n.uid IN \$uids DETACH DELETE n",
-                q,
-            )
-            assert m, q
+                    tx.staged_edges.add((row["uid"], rel, key, ns))
+        elif "MATCH (n)-[r]-() WHERE r.tkb_managed = true AND r.tkb_namespace = $namespace DELETE r" in q:
+            label = re.search(r"MATCH \(n:(\w+) \{tkb_namespace:\$namespace\}\)", q)[1]
+            ns = params["namespace"]
+            stale = {
+                key
+                for key, node in tx.staged_nodes.items()
+                if key[0] == label and node["tkb_namespace"] == ns and key[1] not in params["uids"]
+            }
+            tx.staged_edges -= {
+                e
+                for e in tx.staged_edges
+                if e[3] == ns and (e[2] in stale or ("TKBAssertion", e[0]) in stale)
+            }
+        elif "AND NOT EXISTS { (n)-[]-() } DELETE n" in q:
+            label = re.search(r"MATCH \(n:(\w+) \{tkb_namespace:\$namespace\}\)", q)[1]
+            ns = params["namespace"]
             for key, node in tx.staged_nodes.copy().items():
                 if (
-                    key[0] == m[1]
-                    and node["tkb_namespace"] == params["namespace"]
+                    key[0] == label
+                    and node["tkb_namespace"] == ns
                     and key[1] not in params["uids"]
+                    and not self._has_any_edge(tx, key)
                 ):
                     del tx.staged_nodes[key]
                     count += 1
-                    tx.staged_edges -= {
-                        e for e in tx.staged_edges if e[2] == key or ("TKBAssertion", e[0]) == key
-                    }
+        elif "REMOVE n:" in q and "SET n:TKBDetached" in q:
+            label = re.search(r"MATCH \(n:(\w+) \{tkb_namespace:\$namespace\}\)", q)[1]
+            ns = params["namespace"]
+            detached_n = 0
+            for key, node in tx.staged_nodes.copy().items():
+                if (
+                    key[0] == label
+                    and node["tkb_namespace"] == ns
+                    and key[1] not in params["uids"]
+                    and self._has_any_edge(tx, key)
+                ):
+                    del tx.staged_nodes[key]
+                    archived = dict(node, tkb_active=False)
+                    tx.staged_detached[key] = archived
+                    detached_n += 1
+            single_row = {"n": detached_n}
+        else:
+            raise AssertionError(q)
         return SimpleNamespace(
             consume=lambda: SimpleNamespace(counters=SimpleNamespace(nodes_deleted=count)),
             single=lambda: single_row,
@@ -408,7 +465,7 @@ def test_sync_lifecycle(graph):
     save()
     sync()
     outgoing = {
-        (rel, key[1]) for uid, rel, key in driver.edges if uid == "local:" + a["assertion_id"]
+        (rel, key[1]) for uid, rel, key, _ in driver.edges if uid == "local:" + a["assertion_id"]
     }
     assert outgoing == {
         ("SUBJECT", "local:" + a["subject_id"]),
@@ -899,6 +956,157 @@ def test_yaml_date_entity_properties_roundtrip_and_invalid_type(graph, tmp_path)
     }
 
 
+def test_visual_csv_overwrite_invalidates_experiment_observation(tmp_path):
+    db = tmp_path / "vis_kg.db"
+    csv_path = tmp_path / "real_visual.csv"
+    header = [
+        "id",
+        "video_path",
+        "断裂时间点",
+        "断裂模式",
+        "材料类型",
+        "清晰度",
+        "断裂位置",
+        "断裂帧数",
+        "视频时长",
+        "视频帧率",
+        "视频总帧数",
+        "has_fracture",
+        "is_abnormal",
+        "标注状态",
+        "断裂帧_前",
+        "断裂帧_后",
+        "标注备注",
+        "断裂状态",
+        "异常_未夹紧",
+        "异常_视频异常",
+        "异常_爆炸性断裂",
+        "现象_伸长",
+        "现象_颈缩",
+        "现象_开裂",
+        "现象_界面分离",
+        "断裂时间范围_下界",
+        "断裂时间范围_上界",
+        "现象_断后脱夹",
+    ]
+
+    def make_row(vid: str, unclamped: str) -> dict[str, str]:
+        return dict(
+            dict.fromkeys(header, ""),
+            id=vid,
+            video_path=f"videos/{vid}.mp4",
+            材料类型="金属",
+            断裂位置="标距内",
+            标注状态="已完成",
+            断裂状态="发生断裂",
+            断裂模式="韧性断裂",
+            异常_未夹紧=unclamped,
+            异常_视频异常="否",
+            异常_爆炸性断裂="否",
+            现象_伸长="是",
+            现象_颈缩="是",
+            现象_开裂="否",
+            现象_界面分离="否",
+            现象_断后脱夹="否",
+        )
+
+    def write_csv(rows: list[dict[str, str]]) -> None:
+        with csv_path.open("w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=header)
+            writer.writeheader()
+            writer.writerows(rows)
+
+    write_csv([make_row("v1", "是"), make_row("v2", "是")])
+    import_visual_csv(db, real_csv=csv_path)
+    rec1 = "ds_visual_real_v1::v1"
+    rec2 = "ds_visual_real_v1::v2"
+    record_human_verdict(db, record_id=rec1, verdict=HumanVerdict.INVALID, reviewer="r1", rationale="slip")
+    record_human_verdict(db, record_id=rec2, verdict=HumanVerdict.INVALID, reviewer="r1", rationale="slip")
+
+    kg_doc = {
+        "entities": [
+            {"entity_id": "ent_slip", "category": "visual_phenomenon", "canonical_name": "夹持打滑"},
+            {"entity_id": "ent_rev", "category": "failure_criterion", "canonical_name": "人工复核"},
+        ],
+        "assertions": [
+            {
+                "assertion_id": "obs_v1",
+                "subject_id": "ent_slip",
+                "predicate": "indicates_criterion",
+                "object_id": "ent_rev",
+                "assertion_kind": "experimental_observation",
+                "experiment_record_id": rec1,
+                "record_origin": "real_experiment",
+                "evidence_locator": "异常_未夹紧",
+                "evidence_quote": "v1 标注异常_未夹紧=是",
+                "review_status": "human_approved",
+                "reviewer": "r1",
+            },
+            {
+                "assertion_id": "obs_v2",
+                "subject_id": "ent_slip",
+                "predicate": "indicates_criterion",
+                "object_id": "ent_rev",
+                "assertion_kind": "experimental_observation",
+                "experiment_record_id": rec2,
+                "record_origin": "real_experiment",
+                "evidence_locator": "异常_未夹紧",
+                "evidence_quote": "v2 标注异常_未夹紧=是",
+                "review_status": "human_approved",
+                "reviewer": "r1",
+            },
+        ],
+    }
+    kg_path = tmp_path / "vis_kg.yaml"
+    import_kg_snapshot(db, dump(kg_path, kg_doc))
+    driver = FakeDriver()
+    sync_neo4j(db, driver=driver, namespace="vis")
+    assert [a["assertion_id"] for a in expand_kg(db, "夹持打滑")["assertions"]] == ["obs_v1", "obs_v2"]
+    assert len([k for k in driver.nodes if k[0] == "TKBAssertion"]) == 2
+
+    # Overwrite v1 in-place ("是" -> "否") while leaving v2 unchanged and re-import CSV.
+    write_csv([make_row("v1", "否"), make_row("v2", "是")])
+    import_visual_csv(db, real_csv=csv_path)
+
+    # Stale v1 observation disappears from expand_kg and is pruned from Neo4j; unchanged v2 stays visible.
+    assert [a["assertion_id"] for a in expand_kg(db, "夹持打滑")["assertions"]] == ["obs_v2"]
+    report = sync_neo4j(db, driver=driver, namespace="vis")
+    assert report["synced_counts"]["assertions"] == 1
+    assert report["pruned_counts"]["assertions"] == 1
+    assert [uid for lbl, uid in driver.nodes if lbl == "TKBAssertion"] == ["vis:obs_v2"]
+
+    # Adding a new human review on v1 without re-verifying/re-importing the KG assertion still keeps old obs_v1 hidden.
+    record_human_verdict(db, record_id=rec1, verdict=HumanVerdict.VALID, reviewer="r2", rationale="rechecked")
+    assert [a["assertion_id"] for a in expand_kg(db, "夹持打滑")["assertions"]] == ["obs_v2"]
+
+    # Re-importing after re-verification re-binds the new evidence fingerprint and restores visibility.
+    kg_doc["assertions"][0]["evidence_quote"] = "v1 更正后复核记录"
+    import_kg_snapshot(db, dump(kg_path, kg_doc))
+    assert [a["assertion_id"] for a in expand_kg(db, "夹持打滑")["assertions"]] == ["obs_v1", "obs_v2"]
+
+
+def test_sync_prunes_owned_edges_and_preserves_external_edges(graph):
+    db, doc, save = graph
+    a = doc["assertions"][0]
+    doc["assertions"] = [a]
+    save()
+    driver = FakeDriver()
+    sync_neo4j(db, driver=driver, namespace="ns_ext")
+    target_entity = ("TKBEntity", f"ns_ext:{a['subject_id']}")
+    driver.add_external_edge("ext_app_node", "LINKS_TO", target_entity)
+
+    # Revoke the last assertion referencing subject_id and re-sync.
+    a["review_status"] = "rejected"
+    save()
+    report = sync_neo4j(db, driver=driver, namespace="ns_ext")
+    assert report["pruned_counts"]["assertions"] == 1
+    assert report["detached_counts"]["entities"] == 1
+    assert target_entity not in driver.nodes
+    assert target_entity in driver.detached_nodes
+    assert driver.edges == set()
+    assert ("ext_app_node", "LINKS_TO", target_entity) in driver.external_edges
+
+
 @pytest.mark.neo4j
 def test_live_projection(graph):
     import os
@@ -949,6 +1157,10 @@ def test_live_projection(graph):
 
             import time
 
+            ext_node_uid = f"ext_app_{uuid4().hex}"
+            ext_entity_uid = f"{namespace}:{doc['assertions'][0]['subject_id']}"
+            tx_tag = f"tx_a_{uuid4().hex}"
+
             with (
                 driver.session(database="neo4j") as sb,
                 driver.session(database="neo4j") as sa,
@@ -961,7 +1173,7 @@ def test_live_projection(graph):
                     )
 
                     def run_tx_a():
-                        tx_a = sa.begin_transaction()
+                        tx_a = sa.begin_transaction(metadata={"tkb_test_tx": tx_tag})
                         try:
                             a_started.set()
                             sync_mod._project(
@@ -983,10 +1195,11 @@ def test_live_projection(graph):
                     a_blocked = False
                     while time.monotonic() < deadline:
                         rows = sobs.run(
-                            "SHOW TRANSACTIONS YIELD status, currentQuery "
+                            "SHOW TRANSACTIONS YIELD status, metaData "
                             "WHERE status STARTS WITH 'Blocked' "
-                            "  AND currentQuery CONTAINS 'TKBSyncState' "
-                            "RETURN status"
+                            "  AND metaData.tkb_test_tx = $tag "
+                            "RETURN status",
+                            tag=tx_tag,
                         ).data()
                         if rows:
                             a_blocked = True
@@ -1009,9 +1222,53 @@ def test_live_projection(graph):
                     ).single()["n"]
                     == 0
                 )
+
+            # Live external relationship preservation regression: attach an external edge to a managed entity,
+            # clear all assertions in the namespace, and verify owned edges are removed while external edges survive.
+            with driver.session(database="neo4j") as session:
+                session.run(
+                    "MATCH (e:TKBEntity {uid:$euid}) "
+                    "CREATE (ext:ExternalApp {uid:$xuid})-[:EXTERNAL_LINK]->(e)",
+                    euid=ext_entity_uid,
+                    xuid=ext_node_uid,
+                ).consume()
+            doc.update(entities=[], assertions=[])
+            save()
+            ext_report = sync_neo4j(db, driver=driver, namespace=namespace)
+            assert ext_report["detached_counts"]["entities"] == 1
+            with driver.session(database="neo4j") as session:
+                assert (
+                    session.run(
+                        "MATCH (e:TKBEntity {uid:$euid}) RETURN count(e) AS n",
+                        euid=ext_entity_uid,
+                    ).single()["n"]
+                    == 0
+                )
+                assert (
+                    session.run(
+                        "MATCH (:ExternalApp {uid:$xuid})-[r:EXTERNAL_LINK]->(e:TKBDetached {uid:$euid}) "
+                        "RETURN count(r) AS n",
+                        xuid=ext_node_uid,
+                        euid=ext_entity_uid,
+                    ).single()["n"]
+                    == 1
+                )
+                assert (
+                    session.run(
+                        "MATCH ()-[r {tkb_managed:true, tkb_namespace:$ns}]-() RETURN count(r) AS n",
+                        ns=namespace,
+                    ).single()["n"]
+                    == 0
+                )
         finally:
             doc.update(entities=[], assertions=[])
             save()
             sync_neo4j(db, driver=driver, namespace=namespace)
             with driver.session(database="neo4j") as session:
-                session.run("MATCH (s:TKBSyncState {uid:$uid}) DELETE s", uid=state_uid).consume()
+                session.run(
+                    "MATCH (n) WHERE n.uid IN [$suid, $xuid] OR (n:TKBDetached AND n.tkb_namespace=$ns) "
+                    "DETACH DELETE n",
+                    suid=state_uid,
+                    xuid=ext_node_uid,
+                    ns=namespace,
+                ).consume()

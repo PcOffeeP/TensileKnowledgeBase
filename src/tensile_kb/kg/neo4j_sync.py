@@ -114,7 +114,7 @@ def _project(tx, snapshot, namespace, expected_epoch: int, snapshot_sha256: str)
             rows=rows,
         ).consume()
     for rel, label, key in _EDGES:
-        # A null target (evidence kind changed) also retires the old edge.
+        # Only manage relationships explicitly owned by this namespace; leave external edges intact.
         rows = [
             {
                 "uid": f"{namespace}:{a['assertion_id']}",
@@ -124,24 +124,54 @@ def _project(tx, snapshot, namespace, expected_epoch: int, snapshot_sha256: str)
         ]
         tx.run(
             f"""UNWIND $rows AS row MATCH (a:TKBAssertion {{uid:row.uid}})-[r:{rel}]->(old)
-            WHERE row.target IS NULL OR old.uid <> row.target DELETE r""",
+            WHERE r.tkb_managed = true AND r.tkb_namespace = $namespace
+              AND (row.target IS NULL OR old.uid <> row.target)
+            DELETE r""",
             rows=rows,
+            namespace=namespace,
         ).consume()
         tx.run(
             f"""UNWIND $rows AS row MATCH (a:TKBAssertion {{uid:row.uid}}), (n:TKB{label} {{uid:row.target}})
-            MERGE (a)-[:{rel}]->(n)""",
+            MERGE (a)-[r:{rel}]->(n)
+            SET r.tkb_managed = true, r.tkb_namespace = $namespace""",
             rows=rows,
+            namespace=namespace,
         ).consume()
     pruned = {}
+    detached = {}
     for group, label, _, _ in reversed(_NODES):
-        summary = tx.run(
+        # 1) Remove ONLY relationships managed by this sync namespace on stale nodes.
+        tx.run(
             f"""MATCH (n:TKB{label} {{tkb_namespace:$namespace}})
-            WHERE NOT n.uid IN $uids DETACH DELETE n""",
+            WHERE NOT n.uid IN $uids
+            MATCH (n)-[r]-()
+            WHERE r.tkb_managed = true AND r.tkb_namespace = $namespace
+            DELETE r""",
             namespace=namespace,
             uids=expected[group],
         ).consume()
-        pruned[group] = summary.counters.nodes_deleted
-    return pruned
+        # 2) Delete stale nodes that have no remaining (external) relationships.
+        del_summary = tx.run(
+            f"""MATCH (n:TKB{label} {{tkb_namespace:$namespace}})
+            WHERE NOT n.uid IN $uids AND NOT EXISTS {{ (n)-[]-() }}
+            DELETE n""",
+            namespace=namespace,
+            uids=expected[group],
+        ).consume()
+        pruned[group] = del_summary.counters.nodes_deleted
+        # 3) If external relationships remain on a stale node, preserve the node and external edges
+        #    while retiring it from active projection labels.
+        det_record = tx.run(
+            f"""MATCH (n:TKB{label} {{tkb_namespace:$namespace}})
+            WHERE NOT n.uid IN $uids AND EXISTS {{ (n)-[]-() }}
+            REMOVE n:TKB{label}, n:{label}
+            SET n:TKBDetached, n.tkb_active = false
+            RETURN count(n) AS n""",
+            namespace=namespace,
+            uids=expected[group],
+        ).single()
+        detached[group] = 0 if det_record is None else int(det_record["n"])
+    return pruned, detached
 
 
 def _read_approved_snapshot(db_path) -> dict:
@@ -174,6 +204,7 @@ def sync_neo4j(
             "expected_counts": counts,
             "synced_counts": dict.fromkeys(counts, 0),
             "pruned_counts": dict.fromkeys(counts, 0),
+            "detached_counts": dict.fromkeys(counts, 0),
         }
 
     resolved_uri = os.getenv("NEO4J_URI", "bolt://127.0.0.1:7687") if uri is None else uri
@@ -214,7 +245,7 @@ def sync_neo4j(
             base_epoch = _read_current_epoch(session, state_uid)
             snapshot = _read_approved_snapshot(db_path)
             counts = {k: len(v) for k, v in snapshot.items()}
-            pruned_counts = session.execute_write(
+            pruned_counts, detached_counts = session.execute_write(
                 _project, snapshot, namespace, base_epoch, _snapshot_sha256(snapshot)
             )
     except ImportError:
@@ -228,4 +259,5 @@ def sync_neo4j(
         "expected_counts": counts,
         "synced_counts": counts.copy(),
         "pruned_counts": pruned_counts,
+        "detached_counts": detached_counts,
     }

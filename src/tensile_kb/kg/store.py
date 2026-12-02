@@ -10,6 +10,7 @@ import yaml
 from tensile_kb.db.connection import init_database, sqlite_session
 from tensile_kb.domain.enums import AssertionKind, EntityCategory
 from tensile_kb.kg.schema import KGSnapshotContract, normalized
+from tensile_kb.review import compute_experiment_evidence_sha256
 
 
 class _UniqueKeySafeLoader(yaml.SafeLoader):
@@ -86,7 +87,7 @@ def _find_supporting_chunks(
     return matched
 
 
-def _check_evidence(conn, a):
+def _check_evidence(conn, a) -> str | None:
     approved = a.review_status == "human_approved"
     if a.experiment_record_id:
         row = conn.execute(
@@ -95,17 +96,34 @@ def _check_evidence(conn, a):
         ).fetchone()
         if not row:
             raise ValueError(f"{a.assertion_id}: missing matching experiment")
-        if approved and not conn.execute(
-            """SELECT 1 FROM validity_reviews
-               WHERE record_id=? AND entry_kind='human_verdict'
-                 AND trim(coalesce(reviewer, '')) != ''
-               LIMIT 1""",
-            (a.experiment_record_id,),
-        ).fetchone():
+        current_sha = compute_experiment_evidence_sha256(conn, a.experiment_record_id)
+        if (
+            a.qualifiers.experiment_evidence_sha256 is not None
+            and a.qualifiers.experiment_evidence_sha256 != current_sha
+        ):
             raise ValueError(
-                f"{a.assertion_id}: experiment record {a.experiment_record_id} lacks human review"
+                f"{a.assertion_id}: experiment_evidence_sha256 does not match current record"
             )
-        return
+        if approved:
+            latest_review = conn.execute(
+                """SELECT evidence_json FROM validity_reviews
+                   WHERE record_id=? AND entry_kind='human_verdict'
+                     AND trim(coalesce(reviewer, '')) != ''
+                   ORDER BY rowid DESC LIMIT 1""",
+                (a.experiment_record_id,),
+            ).fetchone()
+            if not latest_review:
+                raise ValueError(
+                    f"{a.assertion_id}: experiment record {a.experiment_record_id} lacks human review"
+                )
+            review_ev = json.loads(latest_review["evidence_json"])
+            if review_ev.get("record_evidence_sha256") != current_sha:
+                raise ValueError(
+                    f"{a.assertion_id}: experiment record {a.experiment_record_id} human review is stale "
+                    "for current record contents"
+                )
+            return current_sha
+        return None
     source = conn.execute(
         """SELECT * FROM knowledge_sources WHERE source_id=? AND source_kind=?
         AND (source_kind!='standard_summary' OR fulltext_allowed=0)""",
@@ -124,6 +142,7 @@ def _check_evidence(conn, a):
         chunk_id=chunk,
     ):
         raise ValueError(f"{a.assertion_id}: missing supporting retrieval chunk for evidence quote")
+    return None
 
 
 def _upsert(conn, table, key, values, json_fields):
@@ -167,9 +186,12 @@ def import_kg_snapshot(db_path, file_path) -> dict:
                 ("aliases", "properties"),
             )
         for a in snapshot.assertions:
-            _check_evidence(conn, a)
+            bound_exp_sha = _check_evidence(conn, a)
             row = a.model_dump(mode="json")
-            row["qualifiers"] = a.qualifiers.model_dump(mode="json", exclude_none=True)
+            qualifiers = a.qualifiers.model_dump(mode="json", exclude_none=True)
+            if bound_exp_sha is not None:
+                qualifiers["experiment_evidence_sha256"] = bound_exp_sha
+            row["qualifiers"] = qualifiers
             _upsert(conn, "kg_assertions", "assertion_id", row, ("qualifiers",))
         removed = {}
         for table, key, ids in [
@@ -199,6 +221,7 @@ def _entity_sql(alias):
 
 _APPROVED = f"""SELECT a.*, {_entity_sql("sub")} AS subject, {_entity_sql("obj")} AS object,
     s.fulltext_allowed AS _source_fulltext_allowed,
+    h.evidence_json AS _review_evidence_json,
     json_object('source_id',s.source_id,'source_kind',s.source_kind,'standard_code',s.standard_code,
         'standard_version',s.standard_version,'doi',s.doi,'year',s.year,'title',s.title,'review_status',s.review_status) AS source,
     json_object('record_id',r.record_id,'dataset_id',r.dataset_id,'data_modality',r.data_modality,'origin',r.origin,
@@ -233,6 +256,7 @@ def fetch_approved_kg_snapshot(conn) -> dict:
         for row in rows:
             a = dict(zip(columns, row))
             source_fulltext = a.pop("_source_fulltext_allowed")
+            review_evidence_raw = a.pop("_review_evidence_json")
             qualifiers = json.loads(a.pop("qualifiers_json"))
             a["qualifiers"] = qualifiers
             if a["assertion_kind"] in {"standard_rule", "literature_claim"}:
@@ -250,6 +274,14 @@ def fetch_approved_kg_snapshot(conn) -> dict:
                 a["evidence_chunk_ids"] = [cid for cid, _ in supporting]
                 a["evidence_chunk_sha256s"] = [sha for _, sha in supporting]
             else:
+                current_sha = compute_experiment_evidence_sha256(conn, a["experiment_record_id"])
+                review_ev = json.loads(review_evidence_raw) if review_evidence_raw else {}
+                if (
+                    not current_sha
+                    or review_ev.get("record_evidence_sha256") != current_sha
+                    or qualifiers.get("experiment_evidence_sha256") != current_sha
+                ):
+                    continue
                 a["evidence_chunk_ids"] = []
                 a["evidence_chunk_sha256s"] = []
             for field, group, key in [

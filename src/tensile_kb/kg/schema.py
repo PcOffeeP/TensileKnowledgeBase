@@ -9,7 +9,12 @@ from pydantic import Field, StrictFloat, StrictInt, TypeAdapter, field_validator
 
 from tensile_kb.audit import _has_private_path
 from tensile_kb.domain.enums import EntityCategory, StrainMethod, StressConvention
-from tensile_kb.domain.models import ContractBase, KGAssertionContract, KGEntityContract
+from tensile_kb.domain.models import (
+    SHA256_HEX_PATTERN,
+    ContractBase,
+    KGAssertionContract,
+    KGEntityContract,
+)
 
 _JSON_DICT_ADAPTER = TypeAdapter(dict[str, Any])
 
@@ -79,6 +84,7 @@ class KGQualifierContract(ContractBase):
     specimen_geometry: str | None = None
     scope_note: str | None = None
     chunk_id: str | None = Field(None, min_length=1)
+    experiment_evidence_sha256: str | None = Field(None, pattern=SHA256_HEX_PATTERN)
 
     @field_validator("strain_rate", mode="before")
     @classmethod
