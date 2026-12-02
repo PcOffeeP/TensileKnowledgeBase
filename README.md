@@ -16,6 +16,7 @@ TensileKnowledgeBase/
 │   ├── sources.example.yaml       # 外部只读数据源路径示例（本地复制为 sources.local.yaml 使用）
 │   └── datasets/                  # 声明式标量表/公开曲线映射配置与金属/陶瓷规则框架 YAML
 ├── data/
+│   ├── kg/kg_seed.example.yaml    # 36 条待核验标准断言全量快照
 │   ├── standards/                 # 人工整理的标准核心判据摘要 YAML（严禁存放受版权保护的标准全文 PDF）
 │   ├── eval/                      # 检索评测问题集与标准答案出处（Stage 2 填充）
 │   └── raw/                       # 本地原始公开曲线与 OA 论文缓存目录（已被 Git 忽略）
@@ -30,6 +31,7 @@ TensileKnowledgeBase/
 │   ├── datasets/                  # 声明式标量/曲线数据集配置契约与 CSV/XLSX 只读读取器
 │   ├── curves/                    # 曲线通道单位归一化、原子落盘与描述性特征提取引擎
 │   ├── knowledge/                 # 标准摘要与 OA 论文许可门禁导入、章节/三线表切块器（惰性加载 PyMuPDF）
+│   ├── kg/                        # 契约、SQLite 审核投影、Neo4j 同步
 │   ├── retrieval/                 # 术语保护 BM25 + Chroma/BGE-M3 双路检索、RRF 融合、原子 generation 索引与源级 Recall@5 评测
 │   ├── ingest/
 │   │   ├── visual_csv.py          # 28 列真实/合成视觉 CSV 只读导入与 6 类自动提醒生成
@@ -81,6 +83,22 @@ uv run tkb review list --limit 10
 uv run tkb doctor
 uv run tkb audit --strict
 ```
+
+**图谱快速开始**（示例全部为草稿；建议在独立演示库运行）：
+
+```bash
+export TKB_DB_PATH=var/kg_demo.db
+uv run tkb ingest standards --include-draft
+uv run tkb kg import --file data/kg/kg_seed.example.yaml
+uv run tkb kg expand "GB/T 228.1" --json
+uv run tkb kg sync-neo4j --dry-run --json
+# 可选：启动本地容器后执行真实投影（生产环境请另设密码）
+docker compose up -d neo4j
+uv run --extra kg tkb kg sync-neo4j --namespace kg_demo
+unset TKB_DB_PATH
+```
+
+导入是全量对账，不是追加。草稿示例的查询和投影均为空；标准摘要与对应断言经人工分别审核后才可见。同步回收指定 namespace 中不再获准的节点，无须删除数据卷。
 
 *(注：`tkb ingest standards` 默认按 `data/standards/standards_seed.yaml` 执行全量对账而非增量追加；若使用独立人工转正清单，请始终显式传 `--file <清单.yaml>`。具备许可的 OA 论文清单参考 `config/datasets/oa_papers_manifest.example.yaml`，装好 `--extra rag` 后运行 `uv run tkb ingest papers --manifest <清单.yaml>` 即可完成正文与三线表切片入库；随后可通过 `tkb index build`、`tkb search`、`tkb eval run --eval-set data/eval/eval_set.example.yaml` 与 `tkb eval show` 完成混合检索与源文档级 `Recall@5` 评测。)*
 

@@ -92,7 +92,7 @@
 
 ### PR-5（TKB-02b）— Chroma + BM25 RRF 双路混合检索与 Recall@5 评测
 
-**状态：** 进行中（分支 `work/tkb-02b-hybrid-rag-eval`）
+**状态：** 已完成（PR-5 已合并；真实语料评测另行验收）
 
 #### 目标
 构建 `Chroma (BGE-M3) + BM25` 双路混合检索原型，并在 15~30 道人工核验问题集上产出可精确复算的源文档级 `Recall@5`。
@@ -111,17 +111,19 @@
 
 ### PR-6（TKB-03a）— 五类实体图谱与 Neo4j 幂等回收同步
 
-**状态：** 待处理
+**状态：** 代码基线就绪；待真实数据人工审核及可选 Neo4j 容器联测。
 
 #### 目标
 沉淀双层 `human_approved` 领域三元组（先 30~50 条精品跑通全链路，再扩至 150~200 条），实现 SQLite 离线一跳与本地 Docker Neo4j 幂等同步及撤销回收。
 
 #### 下一步
-- [ ] 定义规范谓词、同义词消歧与 qualifier 契约，审核并入库首批 30~50 条精品三元组（终态扩至 150~200 条）。
-- [ ] 锁定 `compose.yaml` 中 Neo4j minor 版本，实现 `tkb kg expand` 与 `tkb kg sync-neo4j`（含撤销审核后的过期节点回收）。
+- [x] 定义规范谓词、同义词消歧与 qualifier 契约，并提供首批 36 条待核验精品种子模板（`data/kg/kg_seed.example.yaml`）。
+- [x] 锁定 `compose.yaml` 中 Neo4j minor 版本（`5.26-community`），实现 `tkb kg import`、`tkb kg expand` 与 `tkb kg sync-neo4j`（含撤销审核后的过期节点回收）。
+- [ ] 人工核对转正标准摘要与首批 30~50 条精品三元组（终态扩至 150~200 条），并完成本地 Docker Neo4j 容器实测。
 
 #### 完成标准
-- [ ] 进入 Neo4j 的断言 100% 满足断言与来源双层 `human_approved`；重复同步计数一致；撤销审核后同步清理。
+- [x] 离线单测与高保真有状态模拟驱动全绿：双层 `human_approved` 门禁生效、重复同步计数一致、撤销审核后命名空间内自动回收、零顶层 `neo4j` 依赖。
+- [ ] 真实人工转正三元组入库后，完成本地 Docker Neo4j 5.26 实测同步与撤销回收验证。
 
 ---
 
