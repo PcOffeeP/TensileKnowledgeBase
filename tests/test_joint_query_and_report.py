@@ -333,7 +333,7 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
     # and words ending in 见 like 审阅意见/...) must pass ingest, export, and audit.
     good_note = (
         "CC-BY-4.0；相对路径 实验数据（公开）/曲线/说明.pdf、实验数据/data/说明.pdf、"
-        "审阅意见/实验数据/说明.pdf 与 实验数据/实验室/曲线清单.csv，"
+        "审阅意见/实验数据/说明.pdf、团队可见/实验数据/说明.pdf 与 实验数据/实验室/曲线清单.csv，"
         "公开链接 https://example.org/实验数据（公开）/曲线/说明.pdf"
     )
     good_cfg = dump(
@@ -353,6 +353,7 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
     assert "实验数据（公开）/曲线/说明.pdf" in exported_json
     assert "实验数据/data/说明.pdf" in exported_json
     assert "审阅意见/实验数据/说明.pdf" in exported_json
+    assert "团队可见/实验数据/说明.pdf" in exported_json
     assert "https://example.org/实验数据（公开）/曲线/说明.pdf" in exported_json
 
     # Pre-existing DB rows with embedded absolute paths must be rejected by both export and audit
