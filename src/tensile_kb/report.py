@@ -1,10 +1,14 @@
 """Publish allowlisted ledger summaries, never raw evidence or storage paths."""
 
+import hashlib
 import json
 import os
 import re
 import stat
+import tempfile
+import threading
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import asdict
 from importlib.metadata import PackageNotFoundError, metadata
 from pathlib import Path, PureWindowsPath
@@ -12,6 +16,11 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 import yaml
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 
 from tensile_kb.audit import (
     _has_private_path,
@@ -25,6 +34,9 @@ from tensile_kb.domain.enums import EntityCategory
 from tensile_kb.kg.store import fetch_approved_kg_snapshot
 from tensile_kb.retrieval.eval import _validate_export_target, safe_eval_summary
 from tensile_kb.retrieval.index import active, corpus, fingerprint, location
+
+_EXPORT_LOCKS_GUARD = threading.Lock()
+_EXPORT_THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
 _EXTERNAL_URI_RE = re.compile(r"^external://([A-Za-z0-9][A-Za-z0-9._-]{0,63})$")
 _DOI_PREFIX_RE = re.compile(r"^10\.\d{4,9}$")
@@ -413,6 +425,26 @@ def _read_regular_file_bytes(target: Path) -> bytes:
         os.close(fd)
 
 
+@contextmanager
+def _output_dir_lock(out_dir: Path):
+    """Serialize concurrent report exports targeting the same resolved output directory."""
+    resolved = out_dir.resolve()
+    with _EXPORT_LOCKS_GUARD:
+        lock = _EXPORT_THREAD_LOCKS.setdefault(resolved, threading.Lock())
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:24]
+    lock_file = Path(tempfile.gettempdir()) / f"tkb-report-export-{digest}.lock"
+    with lock:
+        if fcntl is None:  # pragma: no cover - non-POSIX fallback
+            yield
+            return
+        with lock_file.open("a+", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def _unlink_best_effort(paths: list[Path]) -> list[str]:
     """Remove temporary files one by one, collecting cleanup errors without masking callers."""
     errors: list[str] = []
@@ -748,29 +780,30 @@ def export_report_pack(
     out = Path(output_dir or root / "docs/results").expanduser()
     if out.exists() and not out.is_dir():
         raise NotADirectoryError("output_dir must be a directory")
-    paths = []
-    for name in ("summary.json", "summary.md"):
-        path = _validate_export_target(
-            out / name, project_root=root, overwrite=overwrite, protected_paths=[db_path]
-        )
-        if path != out.resolve() / name or (out / name).is_symlink():
-            raise PermissionError("report file must not be a symbolic link")
-        paths.append(path)
-    with sqlite_session(Path(db_path), readonly=True) as c:
-        c.execute("BEGIN")
-        payload = _collect(c, index_dir, root)
-    data = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
-    markdown = _render_markdown(payload)
-    if (
-        _has_private_path(payload)
-        or _local_path(payload)
-        or _has_private_path(markdown)
-        or _standard_fulltext(payload)
-        or _markdown_has_standard_fulltext(markdown)
-    ):
-        raise ValueError("report contains private paths or restricted standard fulltext")
-    out.mkdir(parents=True, exist_ok=True)
-    _publish_files([(paths[0], data), (paths[1], markdown)], overwrite=overwrite)
+    with _output_dir_lock(out):
+        paths = []
+        for name in ("summary.json", "summary.md"):
+            path = _validate_export_target(
+                out / name, project_root=root, overwrite=overwrite, protected_paths=[db_path]
+            )
+            if path != out.resolve() / name or (out / name).is_symlink():
+                raise PermissionError("report file must not be a symbolic link")
+            paths.append(path)
+        with sqlite_session(Path(db_path), readonly=True) as c:
+            c.execute("BEGIN")
+            payload = _collect(c, index_dir, root)
+        data = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+        markdown = _render_markdown(payload)
+        if (
+            _has_private_path(payload)
+            or _local_path(payload)
+            or _has_private_path(markdown)
+            or _standard_fulltext(payload)
+            or _markdown_has_standard_fulltext(markdown)
+        ):
+            raise ValueError("report contains private paths or restricted standard fulltext")
+        out.mkdir(parents=True, exist_ok=True)
+        _publish_files([(paths[0], data), (paths[1], markdown)], overwrite=overwrite)
     return {
         "output_dir": str(out.resolve().relative_to(root))
         if out.resolve().is_relative_to(root)

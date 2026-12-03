@@ -342,7 +342,11 @@ def _expand_snapshot(snap, query, term, category, assertion_kind, direction, lim
             names.append(entity_id)
         if term in names or term == entity_id:
             exact.append(e)
-        elif any(term in n or (natural and _contains_name(term, n)) for n in names):
+        elif (
+            any(_contains_name(term, n) for n in names)
+            if natural
+            else any(term in n for n in names)
+        ):
             partial.append(e)
     matches = exact or partial
     ids = {e["entity_id"] for e in matches}

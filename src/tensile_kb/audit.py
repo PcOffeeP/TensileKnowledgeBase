@@ -60,13 +60,35 @@ _QUERIES = {
 
 
 _PRIVATE_PATH_RE = re.compile(r"/Users/|/home/|[A-Za-z]:[/\\]+Users[/\\]+", re.IGNORECASE)
+_PUBLIC_URL_RE = re.compile(
+    r"(?:https?://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]+|external://[A-Za-z0-9][A-Za-z0-9._-]{0,63})",
+    re.IGNORECASE,
+)
+_FILE_URI_RE = re.compile(r"(?<![A-Za-z0-9])file:/", re.IGNORECASE)
+_WINDOWS_ABS_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[/\\]|\\\\[A-Za-z0-9._-]+\\")
+_POSIX_ABS_MULTI_RE = re.compile(r"(?<![A-Za-z0-9._/-])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+")
+_POSIX_SENSITIVE_ROOT_RE = re.compile(
+    r"(?<![A-Za-z0-9._/-])/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private)/",
+    re.IGNORECASE,
+)
 _FULLTEXT_TRUE_RE = re.compile(r"""["']?fulltext_allowed["']?\s*:\s*(true|1)\b""", re.IGNORECASE)
 _FENCED_BLOCK_RE = re.compile(r"```([^\n`]*)\n(.*?)```", re.DOTALL)
 
 
+def _string_has_local_or_private_path(text: str) -> bool:
+    if _PRIVATE_PATH_RE.search(text) is not None or _FILE_URI_RE.search(text) is not None:
+        return True
+    scrubbed = _PUBLIC_URL_RE.sub(" ", text)
+    return (
+        _WINDOWS_ABS_RE.search(scrubbed) is not None
+        or _POSIX_ABS_MULTI_RE.search(scrubbed) is not None
+        or _POSIX_SENSITIVE_ROOT_RE.search(scrubbed) is not None
+    )
+
+
 def _has_private_path(value, _seen: set[int] | None = None) -> bool:
     if isinstance(value, str):
-        return _PRIVATE_PATH_RE.search(value) is not None
+        return _string_has_local_or_private_path(value)
     if isinstance(value, (dict, list)):
         seen = set() if _seen is None else _seen
         obj_id = id(value)
@@ -177,7 +199,7 @@ def _scan_results(directory: Path, unreadable: list[str]) -> AuditCheck:
         ext = path.suffix.lower()
         if ext not in {".md", ".json", ".yaml", ".yml", ".csv", ".txt"}:
             continue
-        private = _PRIVATE_PATH_RE.search(content) is not None
+        private = _string_has_local_or_private_path(content)
         if ext in {".json", ".yaml", ".yml", ".csv"}:
             try:
                 if ext == ".json":

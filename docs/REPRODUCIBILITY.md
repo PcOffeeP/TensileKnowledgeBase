@@ -125,15 +125,15 @@ unset TKB_DB_PATH
   uv run tkb index build --index-dir var/indexes_case2 --dense-backend chroma_bge_m3 \
     --embedding-revision <BGE_M3_COMMIT_SHA>
 
-  # 1) 图谱驱动回查三线表切片
-  uv run tkb kg query "PEEK 拉伸强度" --index-dir var/indexes_case2 --kg-sources-only --json
+  # 1) 图谱驱动回查三线表切片（按需加 --origin-type parsed_table 聚焦表格块）
+  uv run tkb kg query "PEEK 拉伸强度" --index-dir var/indexes_case2 --kg-sources-only --origin-type parsed_table --json
 
   # 2) 运行三路对照 Recall@5 评测并导出合规答辩证据包
   uv run tkb eval run --eval-set <黄金评测集.yaml> --index-dir var/indexes_case2 --json
   uv run tkb report export --index-dir var/indexes_case2 --output-dir var/reports/case2 --overwrite
   ```
 - **预期核查要点**：
-  - `--kg-sources-only` 将检索范围限定在图谱关联的 `clue_source_ids` 之内；当同一篇 OA 论文包含正文与三线表等多个切片时，可结合每条命中的 `matched_via_kg_chunk: true`、`origin_type: "parsed_table"`、`doi` 与 `page_no` 精确核查图谱断言绑定的三线表切片；
+  - `--kg-sources-only` 仅限定图谱关联的 `clue_source_ids` 范围，不保证绑定表格必然排进默认前 5；演示三线表核查时建议配合 `--origin-type parsed_table`，并结合每条命中的 `matched_via_kg_chunk: true`、`doi` 与 `page_no` 精确核对图谱断言绑定的三线表切片；
   - `summary.json` / `summary.md` 仅包含 `run_id`、`eval_set_version`、三路宏平均 `Recall@5` 及逐题 `numerator / denominator`、`gold_exceeds_top_k` 与 `theoretical_max_recall`，绝不含 `query`、`notes` 或论文原文。
 
 ### 案例 3：视觉基线、实测曲线特征提取、人工复核闭环与证据包审计

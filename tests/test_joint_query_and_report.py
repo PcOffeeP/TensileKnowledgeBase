@@ -1,6 +1,8 @@
 import json
 import os
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,6 +49,7 @@ def test_joint(indexed, mode):
     assert r["hits"] and all(h["kg_supported"] and not h["fulltext_allowed"] for h in r["hits"])
     assert any(h["matched_via_kg_chunk"] and h["supporting_assertion_ids"] for h in r["hits"])
     assert query("peekalias-cf20")["matched_entities"]
+    assert not query("pe")["matched_entities"]
     assert any(
         e["category"] == "visual_phenomenon"
         for e in query("发生夹持处断裂时怎么办")["matched_entities"]
@@ -287,6 +290,97 @@ def test_export_overwrite_restore_and_cleanup_failure_reports_backup_via_cli(
     assert backup_path.is_file()
     assert backup_path.read_bytes() == old_json
     assert second.read_bytes() == old_md
+
+
+def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
+    db, _, save = graph
+    save()
+    scalar = tmp_path / "scalar.csv"
+    scalar.write_text("temperature,strength\n350,95\n")
+    bad_cfg = dump(
+        tmp_path / "embedded_path_scalar.yaml",
+        dict(
+            yaml.safe_load(SCALAR.read_text()),
+            dataset_id="embedded_path_ds",
+            source_uri="https://doi.org/10.5281/zenodo.16815549",
+            license_note="CC-BY-4.0；许可文件在 /mnt/lab-private/LICENSE.pdf",
+        ),
+    )
+    # Ingest itself enforces _has_private_path on persisted rows; verify both ingest and export/audit block it.
+    bad_ingest = CliRunner().invoke(
+        app, ["ingest", "scalar", "--config", str(bad_cfg), "--file", str(scalar), "--db", str(db)]
+    )
+    assert bad_ingest.exit_code == 1
+    assert "non-portable" in bad_ingest.output
+
+    # Even if a pre-existing DB row already holds an embedded absolute path in license_note
+    # (including directly after CJK punctuation following a valid URL), export and audit block it.
+    with sqlite_session(db) as c:
+        c.execute(
+            "INSERT INTO datasets(dataset_id,name,data_modality,origin,source_uri,license_note) "
+            "VALUES('legacy_embedded','legacy','scalar_table','public_dataset',"
+            "'https://doi.org/10.5281/zenodo.16815549',"
+            "'https://doi.org/10.5281/zenodo.16815549，许可文件在/mnt/lab-private/LICENSE.pdf')"
+        )
+    out = tmp_path / "embedded_blocked"
+    with pytest.raises(ValueError, match="private paths"):
+        export_report_pack(db, out)
+    assert not out.exists()
+
+    polluted = tmp_path / "polluted_results"
+    polluted.mkdir()
+    (polluted / "summary.md").write_text(
+        "https://doi.org/10.5281/zenodo.16815549，许可文件在/mnt/lab-private/LICENSE.pdf\n"
+    )
+    assert not run_audit(db, results_dir=polluted).passed
+
+
+def test_export_concurrent_overwrite_keeps_json_and_markdown_from_same_snapshot(
+    indexed, tmp_path, monkeypatch
+):
+    db_a, idx_a = indexed
+    db_b = tmp_path / "kg_b.db"
+    db_b.write_bytes(db_a.read_bytes())
+    with sqlite_session(db_b) as c:
+        c.execute("UPDATE kg_assertions SET review_status='rejected'")
+
+    out = tmp_path / "concurrent_pack"
+    export_report_pack(db_a, out, index_dir=idx_a)
+
+    real_replace = os.replace
+    a_replaced_first = threading.Event()
+    allow_a_second = threading.Event()
+    first_seen = False
+    state_lock = threading.Lock()
+
+    def staggered_replace(src, dst):
+        nonlocal first_seen
+        result = real_replace(src, dst)
+        if Path(dst) == out / "summary.json":
+            with state_lock:
+                is_first = not first_seen
+                first_seen = True
+            if is_first:
+                a_replaced_first.set()
+                allow_a_second.wait(timeout=0.3)
+        return result
+
+    monkeypatch.setattr(os, "replace", staggered_replace)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(export_report_pack, db_a, out, overwrite=True)
+        assert a_replaced_first.wait(timeout=2.0)
+        fut_b = pool.submit(export_report_pack, db_b, out, overwrite=True)
+        # Give B a chance to contend on the directory lock while A is paused between the two replaces.
+        threading.Event().wait(0.05)
+        allow_a_second.set()
+        fut_a.result(timeout=5.0)
+        fut_b.result(timeout=5.0)
+
+    payload = json.loads((out / "summary.json").read_text())
+    md = (out / "summary.md").read_text()
+    approved = payload["kg_summary"]["approved_snapshot_counts"]["assertions"]
+    assert approved in {0, 36}
+    assert f"assertions={approved}" in md
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX mkfifo required")
