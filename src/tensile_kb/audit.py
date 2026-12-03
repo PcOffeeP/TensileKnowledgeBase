@@ -65,10 +65,11 @@ _PUBLIC_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _FILE_URI_RE = re.compile(r"(?<![A-Za-z0-9])file:/", re.IGNORECASE)
-_WINDOWS_ABS_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[/\\]|\\\\[A-Za-z0-9._-]+\\")
-_POSIX_ABS_MULTI_RE = re.compile(r"(?<![A-Za-z0-9._/-])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+")
+_WINDOWS_ABS_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[/\\]|\\\\[^\s/\\\"'`<>|]+\\")
+_POSIX_SEG = r"[^\s/\"'`<>|,:;，；。！？()（）\[\]{}]+"
+_POSIX_ABS_MULTI_RE = re.compile(rf"(?<![\w._/-])/(?:{_POSIX_SEG}/)+{_POSIX_SEG}")
 _POSIX_SENSITIVE_ROOT_RE = re.compile(
-    r"(?<![A-Za-z0-9._/-])/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private)/",
+    r"(?<![\w._/-])/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private)/",
     re.IGNORECASE,
 )
 _FULLTEXT_TRUE_RE = re.compile(r"""["']?fulltext_allowed["']?\s*:\s*(true|1)\b""", re.IGNORECASE)

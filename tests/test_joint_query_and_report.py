@@ -1,7 +1,9 @@
 import json
 import os
+import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -297,30 +299,51 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
     save()
     scalar = tmp_path / "scalar.csv"
     scalar.write_text("temperature,strength\n350,95\n")
-    bad_cfg = dump(
-        tmp_path / "embedded_path_scalar.yaml",
+    for idx_i, note in enumerate(
+        (
+            "CC-BY-4.0；许可文件在 /mnt/lab-private/LICENSE.pdf",
+            "许可文件在 /data/实验室/LICENSE.pdf",
+        )
+    ):
+        bad_cfg = dump(
+            tmp_path / f"embedded_path_scalar_{idx_i}.yaml",
+            dict(
+                yaml.safe_load(SCALAR.read_text()),
+                dataset_id=f"embedded_path_ds_{idx_i}",
+                source_uri="https://doi.org/10.5281/zenodo.16815549",
+                license_note=note,
+            ),
+        )
+        bad_ingest = CliRunner().invoke(
+            app, ["ingest", "scalar", "--config", str(bad_cfg), "--file", str(scalar), "--db", str(db)]
+        )
+        assert bad_ingest.exit_code == 1
+        assert "non-portable" in bad_ingest.output
+
+    # Valid public URL and relative path containing CJK directory names must not be false positives.
+    good_cfg = dump(
+        tmp_path / "valid_cjk_rel_scalar.yaml",
         dict(
             yaml.safe_load(SCALAR.read_text()),
-            dataset_id="embedded_path_ds",
+            dataset_id="valid_cjk_rel_ds",
             source_uri="https://doi.org/10.5281/zenodo.16815549",
-            license_note="CC-BY-4.0；许可文件在 /mnt/lab-private/LICENSE.pdf",
+            license_note="CC-BY-4.0；参考相对清单 实验数据/实验室/曲线清单.csv 与 https://doi.org/10.5281/zenodo.16815549",
         ),
     )
-    # Ingest itself enforces _has_private_path on persisted rows; verify both ingest and export/audit block it.
-    bad_ingest = CliRunner().invoke(
-        app, ["ingest", "scalar", "--config", str(bad_cfg), "--file", str(scalar), "--db", str(db)]
-    )
-    assert bad_ingest.exit_code == 1
-    assert "non-portable" in bad_ingest.output
+    cli("ingest", "scalar", "--config", good_cfg, "--file", scalar, "--db", db)
+    clean_out = tmp_path / "clean_cjk_rel"
+    export_report_pack(db, clean_out)
+    assert run_audit(db, results_dir=clean_out).passed
+    assert "实验数据/实验室/曲线清单.csv" in (clean_out / "summary.json").read_text()
 
-    # Even if a pre-existing DB row already holds an embedded absolute path in license_note
-    # (including directly after CJK punctuation following a valid URL), export and audit block it.
+    # Even if a pre-existing DB row already holds an embedded Unicode absolute path in license_note,
+    # both export_report_pack and run_audit must reject it without writing polluted files.
     with sqlite_session(db) as c:
         c.execute(
             "INSERT INTO datasets(dataset_id,name,data_modality,origin,source_uri,license_note) "
             "VALUES('legacy_embedded','legacy','scalar_table','public_dataset',"
             "'https://doi.org/10.5281/zenodo.16815549',"
-            "'https://doi.org/10.5281/zenodo.16815549，许可文件在/mnt/lab-private/LICENSE.pdf')"
+            "'https://doi.org/10.5281/zenodo.16815549，许可文件在 /data/实验室/LICENSE.pdf')"
         )
     out = tmp_path / "embedded_blocked"
     with pytest.raises(ValueError, match="private paths"):
@@ -329,10 +352,112 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
 
     polluted = tmp_path / "polluted_results"
     polluted.mkdir()
-    (polluted / "summary.md").write_text(
-        "https://doi.org/10.5281/zenodo.16815549，许可文件在/mnt/lab-private/LICENSE.pdf\n"
-    )
+    (polluted / "summary.md").write_text("许可文件在 /data/实验室/LICENSE.pdf\n")
     assert not run_audit(db, results_dir=polluted).passed
+
+
+def test_export_refuses_to_run_without_cross_process_lock(indexed, tmp_path, monkeypatch):
+    import tensile_kb.report as report_mod
+
+    db, idx = indexed
+    monkeypatch.setattr(report_mod, "fcntl", None)
+    with pytest.raises(RuntimeError, match="cross-process file locking"):
+        export_report_pack(db, tmp_path / "no_flock", index_dir=idx)
+
+
+def test_export_cross_process_different_tmpdir_serializes_overwrite(indexed, tmp_path):
+    db_a, idx_a = indexed
+    db_b = tmp_path / "kg_b.db"
+    db_b.write_bytes(db_a.read_bytes())
+    with sqlite_session(db_b) as c:
+        c.execute("UPDATE kg_assertions SET review_status='rejected'")
+
+    out = tmp_path / "cross_proc_pack"
+    export_report_pack(db_a, out, index_dir=idx_a)
+
+    tmp_a = tmp_path / "tmpdir_a"
+    tmp_b = tmp_path / "tmpdir_b"
+    tmp_a.mkdir()
+    tmp_b.mkdir()
+    a_first_done = tmp_path / "a_first_done.flag"
+    release_a = tmp_path / "release_a.flag"
+    b_entered_publish = tmp_path / "b_entered_publish.flag"
+
+    script_a = f"""
+import os, time
+from pathlib import Path
+from tensile_kb.report import export_report_pack
+
+out = Path({str(out)!r})
+a_first_done = Path({str(a_first_done)!r})
+release_a = Path({str(release_a)!r})
+real_replace = os.replace
+seen = False
+
+def gated_replace(src, dst):
+    global seen
+    res = real_replace(src, dst)
+    if Path(dst) == out / "summary.json" and not seen:
+        seen = True
+        a_first_done.write_text("1")
+        deadline = time.monotonic() + 5.0
+        while not release_a.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    return res
+
+os.replace = gated_replace
+export_report_pack(Path({str(db_a)!r}), out, overwrite=True)
+"""
+    script_b = f"""
+import os
+from pathlib import Path
+from tensile_kb.report import export_report_pack
+
+out = Path({str(out)!r})
+entered = Path({str(b_entered_publish)!r})
+real_replace = os.replace
+
+def mark_replace(src, dst):
+    entered.write_text("1")
+    return real_replace(src, dst)
+
+os.replace = mark_replace
+export_report_pack(Path({str(db_b)!r}), out, overwrite=True)
+"""
+    env_a = {**os.environ, "TMPDIR": str(tmp_a)}
+    env_b = {**os.environ, "TMPDIR": str(tmp_b)}
+    proc_a = subprocess.Popen([sys.executable, "-c", script_a], env=env_a)
+    proc_b = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while not a_first_done.exists() and time.monotonic() < deadline:
+            assert proc_a.poll() is None, f"process A exited early: {proc_a.returncode}"
+            time.sleep(0.01)
+        assert a_first_done.exists()
+
+        proc_b = subprocess.Popen([sys.executable, "-c", script_b], env=env_b)
+        # Process B (with a completely different TMPDIR) must stay blocked on the directory flock
+        # and must not enter publish while Process A still holds the lock.
+        time.sleep(0.2)
+        assert proc_b.poll() is None
+        assert not b_entered_publish.exists()
+
+        release_a.write_text("1")
+        assert proc_a.wait(timeout=10.0) == 0
+        assert proc_b.wait(timeout=10.0) == 0
+    finally:
+        release_a.write_text("1")
+        if proc_a.poll() is None:
+            proc_a.kill()
+        if proc_b is not None and proc_b.poll() is None:
+            proc_b.kill()
+
+    assert b_entered_publish.exists()
+    assert sorted(p.name for p in out.iterdir()) == ["summary.json", "summary.md"]
+    payload = json.loads((out / "summary.json").read_text())
+    md = (out / "summary.md").read_text()
+    assert payload["kg_summary"]["approved_snapshot_counts"]["assertions"] == 0
+    assert "assertions=0" in md
 
 
 def test_export_concurrent_overwrite_keeps_json_and_markdown_from_same_snapshot(
