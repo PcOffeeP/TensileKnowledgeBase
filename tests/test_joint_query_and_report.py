@@ -302,7 +302,9 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
     for idx_i, note in enumerate(
         (
             "CC-BY-4.0；许可文件在 /mnt/lab-private/LICENSE.pdf",
+            "https://doi.org/10.5281/zenodo.16815549，许可文件在/mnt/lab-private/LICENSE.pdf",
             "许可文件在 /data/实验室/LICENSE.pdf",
+            "许可文件在/data/实验室/LICENSE.pdf",
         )
     ):
         bad_cfg = dump(
@@ -320,40 +322,52 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
         assert bad_ingest.exit_code == 1
         assert "non-portable" in bad_ingest.output
 
-    # Valid public URL and relative path containing CJK directory names must not be false positives.
+    # Valid public URL (including CJK parentheses) and relative paths with CJK parentheses/dirs
+    # must pass ingest, export, and audit without false positives.
+    good_note = (
+        "CC-BY-4.0；相对路径 实验数据（公开）/曲线/说明.pdf 与 实验数据/实验室/曲线清单.csv，"
+        "公开链接 https://example.org/实验数据（公开）/曲线/说明.pdf"
+    )
     good_cfg = dump(
         tmp_path / "valid_cjk_rel_scalar.yaml",
         dict(
             yaml.safe_load(SCALAR.read_text()),
             dataset_id="valid_cjk_rel_ds",
             source_uri="https://doi.org/10.5281/zenodo.16815549",
-            license_note="CC-BY-4.0；参考相对清单 实验数据/实验室/曲线清单.csv 与 https://doi.org/10.5281/zenodo.16815549",
+            license_note=good_note,
         ),
     )
     cli("ingest", "scalar", "--config", good_cfg, "--file", scalar, "--db", db)
     clean_out = tmp_path / "clean_cjk_rel"
     export_report_pack(db, clean_out)
     assert run_audit(db, results_dir=clean_out).passed
-    assert "实验数据/实验室/曲线清单.csv" in (clean_out / "summary.json").read_text()
+    exported_json = (clean_out / "summary.json").read_text()
+    assert "实验数据（公开）/曲线/说明.pdf" in exported_json
+    assert "https://example.org/实验数据（公开）/曲线/说明.pdf" in exported_json
 
-    # Even if a pre-existing DB row already holds an embedded Unicode absolute path in license_note,
-    # both export_report_pack and run_audit must reject it without writing polluted files.
-    with sqlite_session(db) as c:
-        c.execute(
-            "INSERT INTO datasets(dataset_id,name,data_modality,origin,source_uri,license_note) "
-            "VALUES('legacy_embedded','legacy','scalar_table','public_dataset',"
-            "'https://doi.org/10.5281/zenodo.16815549',"
-            "'https://doi.org/10.5281/zenodo.16815549，许可文件在 /data/实验室/LICENSE.pdf')"
-        )
-    out = tmp_path / "embedded_blocked"
-    with pytest.raises(ValueError, match="private paths"):
-        export_report_pack(db, out)
-    assert not out.exists()
+    # Pre-existing DB rows with embedded absolute paths (with or without space, ASCII or Unicode)
+    # must be rejected by both export_report_pack (creating no output dir) and run_audit.
+    for case_id, bad_text in (
+        ("legacy_no_space", "https://doi.org/10.5281/zenodo.16815549，许可文件在/mnt/lab-private/LICENSE.pdf"),
+        ("legacy_unicode", "许可文件在 /data/实验室/LICENSE.pdf"),
+    ):
+        case_db = tmp_path / f"{case_id}.db"
+        case_db.write_bytes(db.read_bytes())
+        with sqlite_session(case_db) as c:
+            c.execute(
+                "INSERT INTO datasets(dataset_id,name,data_modality,origin,source_uri,license_note) "
+                "VALUES(?,?,'scalar_table','public_dataset','https://doi.org/10.5281/zenodo.16815549',?)",
+                (case_id, case_id, bad_text),
+            )
+        out = tmp_path / f"blocked_{case_id}"
+        with pytest.raises(ValueError, match="private paths"):
+            export_report_pack(case_db, out)
+        assert not out.exists()
 
-    polluted = tmp_path / "polluted_results"
-    polluted.mkdir()
-    (polluted / "summary.md").write_text("许可文件在 /data/实验室/LICENSE.pdf\n")
-    assert not run_audit(db, results_dir=polluted).passed
+        polluted = tmp_path / f"polluted_{case_id}"
+        polluted.mkdir()
+        (polluted / "summary.md").write_text(bad_text + "\n")
+        assert not run_audit(case_db, results_dir=polluted).passed
 
 
 def test_export_refuses_to_run_without_cross_process_lock(indexed, tmp_path, monkeypatch):
@@ -381,6 +395,7 @@ def test_export_cross_process_different_tmpdir_serializes_overwrite(indexed, tmp
     tmp_b.mkdir()
     a_first_done = tmp_path / "a_first_done.flag"
     release_a = tmp_path / "release_a.flag"
+    b_saw_contention = tmp_path / "b_saw_contention.flag"
     b_entered_publish = tmp_path / "b_entered_publish.flag"
 
     script_a = f"""
@@ -409,12 +424,25 @@ os.replace = gated_replace
 export_report_pack(Path({str(db_a)!r}), out, overwrite=True)
 """
     script_b = f"""
-import os
+import fcntl, os
 from pathlib import Path
 from tensile_kb.report import export_report_pack
 
 out = Path({str(out)!r})
+saw = Path({str(b_saw_contention)!r})
 entered = Path({str(b_entered_publish)!r})
+fd = os.open(out.resolve(), os.O_RDONLY)
+try:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        saw.write_text("blocked")
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        saw.write_text("uncontested")
+finally:
+    os.close(fd)
+
 real_replace = os.replace
 
 def mark_replace(src, dst):
@@ -436,9 +464,11 @@ export_report_pack(Path({str(db_b)!r}), out, overwrite=True)
         assert a_first_done.exists()
 
         proc_b = subprocess.Popen([sys.executable, "-c", script_b], env=env_b)
-        # Process B (with a completely different TMPDIR) must stay blocked on the directory flock
-        # and must not enter publish while Process A still holds the lock.
-        time.sleep(0.2)
+        deadline = time.monotonic() + 5.0
+        while not b_saw_contention.exists() and time.monotonic() < deadline:
+            assert proc_b.poll() is None, f"process B exited early: {proc_b.returncode}"
+            time.sleep(0.01)
+        assert b_saw_contention.read_text() == "blocked"
         assert proc_b.poll() is None
         assert not b_entered_publish.exists()
 
@@ -457,6 +487,63 @@ export_report_pack(Path({str(db_b)!r}), out, overwrite=True)
     payload = json.loads((out / "summary.json").read_text())
     md = (out / "summary.md").read_text()
     assert payload["kg_summary"]["approved_snapshot_counts"]["assertions"] == 0
+    assert "assertions=0" in md
+
+
+def test_export_overwrite_serializes_read_and_publish_across_revocation(
+    indexed, tmp_path, monkeypatch
+):
+    """A's snapshot read and publish are serialized under the directory lock so stale pre-revocation
+    reads can never overwrite B's post-revocation report."""
+    import tensile_kb.report as report_mod
+
+    db, idx = indexed
+    out = tmp_path / "revocation_pack"
+    export_report_pack(db, out, index_dir=idx)
+
+    a_read_done = threading.Event()
+    release_a = threading.Event()
+    b_started = threading.Event()
+    real_collect = report_mod._collect
+    call_count = 0
+    guard = threading.Lock()
+
+    def gated_collect(*args, **kwargs):
+        nonlocal call_count
+        result = real_collect(*args, **kwargs)
+        with guard:
+            call_count += 1
+            is_first = call_count == 1
+        if is_first:
+            a_read_done.set()
+            release_a.wait(timeout=5.0)
+        return result
+
+    monkeypatch.setattr(report_mod, "_collect", gated_collect)
+
+    def run_b():
+        b_started.set()
+        export_report_pack(db, out, index_dir=idx, overwrite=True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(export_report_pack, db, out, index_dir=idx, overwrite=True)
+        assert a_read_done.wait(timeout=5.0)
+        # Revoke all assertions in the same SQLite DB after A read, then start B.
+        with sqlite_session(db) as c:
+            c.execute("UPDATE kg_assertions SET review_status='rejected'")
+        fut_b = pool.submit(run_b)
+        assert b_started.wait(timeout=5.0)
+        # B cannot collect or publish until A finishes and releases the directory lock.
+        with guard:
+            assert call_count == 1
+        release_a.set()
+        fut_a.result(timeout=5.0)
+        fut_b.result(timeout=5.0)
+
+    payload = json.loads((out / "summary.json").read_text())
+    md = (out / "summary.md").read_text()
+    assert payload["kg_summary"]["approved_snapshot_counts"]["assertions"] == 0
+    assert payload["kg_summary"]["approved_cases"] == []
     assert "assertions=0" in md
 
 
@@ -530,6 +617,7 @@ def test_export_stage_write_failure_cleans_temp_files(indexed, tmp_path, monkeyp
 
     db, idx = indexed
     out = tmp_path / "pack_disk_full"
+    out.mkdir()
     real_ntf = report_mod.NamedTemporaryFile
 
     class _FailingStream:
@@ -553,6 +641,10 @@ def test_export_stage_write_failure_cleans_temp_files(indexed, tmp_path, monkeyp
     with pytest.raises(OSError, match="No space left on device"):
         export_report_pack(db, out, index_dir=idx)
     assert list(out.iterdir()) == []
+    new_out = tmp_path / "pack_disk_full_new"
+    with pytest.raises(OSError, match="No space left on device"):
+        export_report_pack(db, new_out, index_dir=idx)
+    assert not new_out.exists()
 
 
 def test_export_sanitizes_signed_source_uri_and_free_text_locator(graph, tmp_path, monkeypatch):

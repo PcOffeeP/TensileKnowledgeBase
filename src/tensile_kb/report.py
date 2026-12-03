@@ -785,6 +785,18 @@ def _validate_pack_targets(
     return paths
 
 
+def _missing_dir_chain(path: Path) -> list[Path]:
+    """Return directories that do not yet exist, ordered deepest-first for safe rollback."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return missing
+
+
 def export_report_pack(
     db_path, output_dir=None, *, index_dir=None, overwrite=False, project_root=None
 ) -> dict:
@@ -792,25 +804,36 @@ def export_report_pack(
     out = Path(output_dir or root / "docs/results").expanduser()
     if out.exists() and not out.is_dir():
         raise NotADirectoryError("output_dir must be a directory")
-    # Pre-validate target path rules and payload compliance before creating output_dir.
+    # Pre-validate target path rules before creating any new output directory.
     _validate_pack_targets(out, root=root, overwrite=overwrite, db_path=db_path)
-    with sqlite_session(Path(db_path), readonly=True) as c:
-        c.execute("BEGIN")
-        payload = _collect(c, index_dir, root)
-    data = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
-    markdown = _render_markdown(payload)
-    if (
-        _has_private_path(payload)
-        or _local_path(payload)
-        or _has_private_path(markdown)
-        or _standard_fulltext(payload)
-        or _markdown_has_standard_fulltext(markdown)
-    ):
-        raise ValueError("report contains private paths or restricted standard fulltext")
+    created_dirs = _missing_dir_chain(out)
     out.mkdir(parents=True, exist_ok=True)
-    with _output_dir_lock(out):
-        paths = _validate_pack_targets(out, root=root, overwrite=overwrite, db_path=db_path)
-        _publish_files([(paths[0], data), (paths[1], markdown)], overwrite=overwrite)
+    succeeded = False
+    try:
+        with _output_dir_lock(out):
+            paths = _validate_pack_targets(out, root=root, overwrite=overwrite, db_path=db_path)
+            with sqlite_session(Path(db_path), readonly=True) as c:
+                c.execute("BEGIN")
+                payload = _collect(c, index_dir, root)
+            data = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+            markdown = _render_markdown(payload)
+            if (
+                _has_private_path(payload)
+                or _local_path(payload)
+                or _has_private_path(markdown)
+                or _standard_fulltext(payload)
+                or _markdown_has_standard_fulltext(markdown)
+            ):
+                raise ValueError("report contains private paths or restricted standard fulltext")
+            _publish_files([(paths[0], data), (paths[1], markdown)], overwrite=overwrite)
+            succeeded = True
+    finally:
+        if not succeeded:
+            for directory in created_dirs:
+                try:
+                    directory.rmdir()
+                except OSError:
+                    break
     return {
         "output_dir": str(out.resolve().relative_to(root))
         if out.resolve().is_relative_to(root)

@@ -61,30 +61,53 @@ _QUERIES = {
 
 _PRIVATE_PATH_RE = re.compile(r"/Users/|/home/|[A-Za-z]:[/\\]+Users[/\\]+", re.IGNORECASE)
 _PUBLIC_URL_RE = re.compile(
-    r"(?:https?://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]+|external://[A-Za-z0-9][A-Za-z0-9._-]{0,63})",
+    r"(?:https?://[^\s\"'`<>|，；。！？、]+|external://[A-Za-z0-9][A-Za-z0-9._-]{0,63})",
     re.IGNORECASE,
 )
 _FILE_URI_RE = re.compile(r"(?<![A-Za-z0-9])file:/", re.IGNORECASE)
 _WINDOWS_ABS_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[/\\]|\\\\[^\s/\\\"'`<>|]+\\")
-_POSIX_SEG = r"[^\s/\"'`<>|,:;，；。！？()（）\[\]{}]+"
-_POSIX_ABS_MULTI_RE = re.compile(rf"(?<![\w._/-])/(?:{_POSIX_SEG}/)+{_POSIX_SEG}")
-_POSIX_SENSITIVE_ROOT_RE = re.compile(
-    r"(?<![\w._/-])/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private)/",
+_TOKEN_SPLIT_RE = re.compile(r"[\s\"'`<>|,:;，；。！？、=]+")
+_POSIX_ABS_ROOT_RE = re.compile(
+    r"^/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private|data|srv|usr|bin|sbin|lib|proc|sys)(?:/|$)",
+    re.IGNORECASE,
+)
+_INLINE_POSIX_ROOT_RE = re.compile(
+    r"(?<![A-Za-z0-9._/-])/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private|data|srv|usr|bin|sbin|lib|proc|sys)/",
     re.IGNORECASE,
 )
 _FULLTEXT_TRUE_RE = re.compile(r"""["']?fulltext_allowed["']?\s*:\s*(true|1)\b""", re.IGNORECASE)
 _FENCED_BLOCK_RE = re.compile(r"```([^\n`]*)\n(.*?)```", re.DOTALL)
 
 
+def _strip_outer_wrappers(token: str) -> str:
+    pairs = (("(", ")"), ("（", "）"), ("[", "]"), ("{", "}"))
+    changed = True
+    while changed and len(token) >= 2:
+        changed = False
+        for left, right in pairs:
+            if token.startswith(left) and token.endswith(right):
+                token = token[1:-1]
+                changed = True
+    return token.lstrip("（([{")
+
+
 def _string_has_local_or_private_path(text: str) -> bool:
     if _PRIVATE_PATH_RE.search(text) is not None or _FILE_URI_RE.search(text) is not None:
         return True
     scrubbed = _PUBLIC_URL_RE.sub(" ", text)
-    return (
-        _WINDOWS_ABS_RE.search(scrubbed) is not None
-        or _POSIX_ABS_MULTI_RE.search(scrubbed) is not None
-        or _POSIX_SENSITIVE_ROOT_RE.search(scrubbed) is not None
-    )
+    if _WINDOWS_ABS_RE.search(scrubbed) is not None:
+        return True
+    for raw_token in _TOKEN_SPLIT_RE.split(scrubbed):
+        if not raw_token or "/" not in raw_token:
+            continue
+        token = _strip_outer_wrappers(raw_token)
+        if token.startswith("/"):
+            parts = [p for p in token.split("/") if p]
+            if len(parts) >= 2 or _POSIX_ABS_ROOT_RE.match(token) is not None:
+                return True
+        elif _INLINE_POSIX_ROOT_RE.search(token) is not None:
+            return True
+    return False
 
 
 def _has_private_path(value, _seen: set[int] | None = None) -> bool:
