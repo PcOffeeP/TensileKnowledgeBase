@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -178,6 +179,192 @@ def test_export_collision_and_rollback(indexed, tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         export_report_pack(db, out, index_dir=idx)
     assert second.read_text() == "competing writer" and list(out.iterdir()) == [second]
+
+
+def test_export_overwrite_midway_failure_restores_prior_files(indexed, tmp_path, monkeypatch):
+    db, idx = indexed
+    out = tmp_path / "pack_overwrite"
+    export_report_pack(db, out, index_dir=idx)
+    first = out / "summary.json"
+    second = out / "summary.md"
+    old_json = first.read_bytes()
+    old_md = second.read_bytes()
+
+    with sqlite_session(db) as c:
+        c.execute("UPDATE kg_assertions SET review_status='rejected'")
+
+    real_replace = os.replace
+
+    def fail_on_second(src, dst):
+        if Path(dst) == second:
+            raise OSError("simulated disk error on summary.md")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_on_second)
+    with pytest.raises(OSError, match="simulated disk error"):
+        export_report_pack(db, out, index_dir=idx, overwrite=True)
+
+    assert first.read_bytes() == old_json
+    assert second.read_bytes() == old_md
+    assert sorted(p.name for p in out.iterdir()) == ["summary.json", "summary.md"]
+
+
+def test_export_sanitizes_signed_source_uri_and_free_text_locator(graph, tmp_path):
+    db, doc, save = graph
+    secret_sig = "SECRET_TOKEN_XYZ_98765"
+    pasted_fulltext = "PASTE_STANDARD_FULLTEXT_PARAGRAPH_DO_NOT_LEAK"
+    doc["assertions"][0]["evidence_locator"] = pasted_fulltext
+    save()
+
+    signed_cfg = dump(
+        tmp_path / "signed_scalar.yaml",
+        dict(
+            yaml.safe_load(SCALAR.read_text()),
+            dataset_id="signed_scalar_ds",
+            source_uri=f"https://downloads.example.com/archive.csv?sig={secret_sig}&expires=9999",
+        ),
+    )
+    doi_cfg = dump(
+        tmp_path / "doi_scalar.yaml",
+        dict(
+            yaml.safe_load(SCALAR.read_text()),
+            dataset_id="doi_scalar_ds",
+            source_uri="https://doi.org/10.5281/zenodo.16815549",
+        ),
+    )
+    scalar = tmp_path / "scalar.csv"
+    scalar.write_text("temperature,strength\n350,95\n")
+    cli("ingest", "scalar", "--config", signed_cfg, "--file", scalar, "--db", db)
+    cli("ingest", "scalar", "--config", doi_cfg, "--file", scalar, "--db", db)
+
+    out = tmp_path / "sanitized_pack"
+    export_report_pack(db, out)
+    json_text = (out / "summary.json").read_text()
+    md_text = (out / "summary.md").read_text()
+    assert secret_sig not in json_text and secret_sig not in md_text
+    assert "downloads.example.com" not in json_text and "downloads.example.com" not in md_text
+    assert pasted_fulltext not in json_text and pasted_fulltext not in md_text
+
+    payload = json.loads(json_text)
+    ds_uris = {d["dataset_id"]: d["source_uri"] for d in payload["datasets"]}
+    assert ds_uris["signed_scalar_ds"] is None
+    assert ds_uris["doi_scalar_ds"] == "https://doi.org/10.5281/zenodo.16815549"
+
+    locators = {c["assertion_id"]: c["evidence_locator"] for c in payload["kg_summary"]["approved_cases"]}
+    assert locators[doc["assertions"][0]["assertion_id"]] is None
+    assert locators[doc["assertions"][1]["assertion_id"]] in {"scope_summary", "validity_notes"}
+    assert run_audit(db, results_dir=out).passed
+
+
+def test_chroma_source_filter_and_multichunk_table_distinction(graph, tmp_path, monkeypatch):
+    db, doc, save = graph
+    claim = doc["assertions"][0]
+    papers = tmp_path / "papers"
+    papers.mkdir()
+    pdf = papers / "multi.pdf"
+    pdf.write_bytes(b"multi-chunk fixture")
+
+    def layout(data):
+        return [
+            ParsedPage(
+                1,
+                ["Introduction: PEEK tensile properties overview and discussion."],
+            ),
+            ParsedPage(
+                2,
+                [
+                    "Results: PEEK tensile properties measured in Table 1.",
+                    ParsedTable("Table 1", [["Material", "UTS (MPa)"], ["PEEK", "95"]]),
+                ],
+            ),
+        ]
+
+    monkeypatch.setattr("tensile_kb.knowledge.chunking.extract_pdf_pages_pymupdf", layout)
+    entry = {
+        "source_id": "paper_multi",
+        "title": "OA multi-chunk fixture",
+        "doi": "10.1234/peek-multi",
+        "year": 2024,
+        "review_status": "human_approved",
+        "reviewed_at": "2025-01-01",
+        "reviewer": "fixture",
+        "license_note": "CC BY",
+        "fulltext_allowed": True,
+        "local_rel_path": pdf.name,
+    }
+    ingest_papers(db, dump(tmp_path / "oa_multi.yaml", {"papers": [entry]}), papers_dir=papers)
+    with sqlite_session(db, readonly=True) as c:
+        table_chunk_id = c.execute(
+            "SELECT chunk_id FROM retrieval_chunks WHERE source_id='paper_multi' AND origin_type='parsed_table'"
+        ).fetchone()[0]
+        total_chunks = c.execute(
+            "SELECT count(*) FROM retrieval_chunks WHERE source_id='paper_multi'"
+        ).fetchone()[0]
+    assert total_chunks >= 2
+
+    claim.update(
+        assertion_kind="literature_claim",
+        source_id="paper_multi",
+        source_kind="oa_paper",
+        evidence_quote="PEEK | 95",
+        evidence_locator="Table 1",
+        qualifiers={"chunk_id": table_chunk_id},
+    )
+    doc["assertions"] = [claim]
+    save()
+
+    class _FakeChroma:
+        def __init__(self):
+            self.items = {}
+            self.last_where = None
+
+        def add(self, *, ids, embeddings, metadatas):
+            for cid, emb, meta in zip(ids, embeddings, metadatas, strict=True):
+                self.items[cid] = (emb, meta)
+
+        def get(self, include=()):
+            return {"ids": list(self.items)}
+
+        def _matches(self, meta, where):
+            if where is None:
+                return True
+            if "$and" in where:
+                return all(self._matches(meta, clause) for clause in where["$and"])
+            for k, v in where.items():
+                if isinstance(v, dict) and "$in" in v:
+                    if meta.get(k) not in v["$in"]:
+                        return False
+                elif meta.get(k) != v:
+                    return False
+            return True
+
+        def query(self, *, query_embeddings, where=None, n_results=5, include=("distances",)):
+            self.last_where = where
+            matched = [cid for cid, (_, meta) in self.items.items() if self._matches(meta, where)]
+            return {"ids": [matched[:n_results]], "distances": [[0.1 for _ in matched[:n_results]]]}
+
+    fake_chroma = _FakeChroma()
+    monkeypatch.setattr("tensile_kb.retrieval.dense.collection", lambda directory, create=False: fake_chroma)
+    def embed(texts):
+        return [[1.0, 0.0] for _ in texts]
+
+    idx = tmp_path / "chroma_idx"
+    build_index(db, idx, dense_backend="chroma_bge_m3", embedder=embed)
+    res = query_kg_and_rag(
+        db,
+        claim["subject_id"],
+        index_dir=idx,
+        mode="hybrid",
+        top_k=10,
+        kg_sources_only=True,
+        embedder=embed,
+    )
+    assert fake_chroma.last_where == {"source_id": {"$in": ["paper_multi"]}}
+    assert len(res["hits"]) >= 2
+    assert all(h["source_id"] == "paper_multi" and h["kg_supported"] for h in res["hits"])
+    chunk_flags = {h["chunk_id"]: h["matched_via_kg_chunk"] for h in res["hits"]}
+    assert chunk_flags[table_chunk_id] is True
+    assert any(not flag for cid, flag in chunk_flags.items() if cid != table_chunk_id)
 
 
 def test_export(indexed, tmp_path):

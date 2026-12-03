@@ -1,10 +1,14 @@
 """Publish allowlisted ledger summaries, never raw evidence or storage paths."""
 
 import json
+import os
+import re
 from collections import Counter, defaultdict
 from dataclasses import asdict
 from importlib.metadata import PackageNotFoundError, metadata
 from pathlib import Path, PureWindowsPath
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -18,8 +22,20 @@ from tensile_kb.config import find_project_root
 from tensile_kb.db.connection import SCHEMA_VERSION, sqlite_session
 from tensile_kb.domain.enums import EntityCategory
 from tensile_kb.kg.store import fetch_approved_kg_snapshot
-from tensile_kb.retrieval.eval import _validate_export_target, _write_report_file, safe_eval_summary
+from tensile_kb.retrieval.eval import _validate_export_target, safe_eval_summary
 from tensile_kb.retrieval.index import active, corpus, fingerprint, location
+
+_EXTERNAL_URI_RE = re.compile(r"^external://[\w.-]+$")
+_DOI_PATH_RE = re.compile(r"^/10\.\d{4,9}/[^\s?#]+$")
+_ZENODO_RECORD_PATH_RE = re.compile(r"^/records/\d+/?$")
+_SAFE_LOCATOR_RE = re.compile(
+    r"^(?:"
+    r"scope_summary|validity_notes"
+    r"|(?:Table|Fig\.?|Figure|Section|Sec\.?|Clause|Appendix|Page|p\.?|pp\.?)\s+[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+){0,3}"
+    r"|(?:表|图|节|章|条款|附录|第)\s*[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+){0,3}\s*(?:页|节|章|条)?"
+    r")$",
+    re.IGNORECASE,
+)
 
 _TABLES = [
     "datasets",
@@ -141,10 +157,10 @@ def _kg(c):
                 "assertion_kind",
                 "source_id",
                 "experiment_record_id",
-                "evidence_locator",
                 "review_status",
             )
         }
+        case["evidence_locator"] = _safe_evidence_locator(a.get("evidence_locator"))
         source = sources.get(a["source_id"], {})
         cases.append(
             dict(
@@ -215,6 +231,8 @@ def _collect(c, index_dir, root):
         c,
         "SELECT dataset_id,name,data_modality,origin,source_uri,source_sha256,license_note FROM datasets ORDER BY dataset_id",
     )
+    for ds in datasets:
+        ds["source_uri"] = _public_source_uri(ds.get("source_uri"))
     batches = _rows(
         c,
         """SELECT dataset_id,batch_id,source_sha256,importer_version,row_count,error_count,status,finished_at
@@ -270,6 +288,91 @@ def _local_path(value):
             or PureWindowsPath(value).is_absolute()
         )
     return False
+
+
+def _public_source_uri(uri: str | None) -> str | None:
+    """Publish only validated public source identifiers; strip raw download URLs or credentials."""
+    if uri is None:
+        return None
+    stripped = uri.strip()
+    if not stripped:
+        return None
+    if _has_private_path(stripped) or _local_path(stripped):
+        raise ValueError("dataset source_uri contains a private or local path")
+    if _EXTERNAL_URI_RE.fullmatch(stripped):
+        return stripped
+    parsed = urlsplit(stripped)
+    if (
+        parsed.scheme == "https"
+        and not parsed.username
+        and not parsed.password
+        and not parsed.query
+        and not parsed.fragment
+    ):
+        host = (parsed.hostname or "").lower()
+        if host == "doi.org" and _DOI_PATH_RE.fullmatch(parsed.path):
+            return stripped
+        if host == "zenodo.org" and _ZENODO_RECORD_PATH_RE.fullmatch(parsed.path):
+            return stripped
+    return None
+
+
+def _safe_evidence_locator(locator: str | None) -> str | None:
+    """Publish only structured short locators (section enum, table/fig/clause/page), never free text."""
+    if locator is None:
+        return None
+    stripped = locator.strip()
+    if not stripped or "\n" in stripped or "\r" in stripped or len(stripped) > 40:
+        return None
+    if _SAFE_LOCATOR_RE.fullmatch(stripped):
+        return stripped
+    return None
+
+
+def _publish_files(pairs: list[tuple[Path, str]], *, overwrite: bool) -> None:
+    """Stage all report artifacts before publishing, restoring prior files if overwrite fails midway."""
+    staged: list[tuple[Path, Path]] = []
+    backups: list[tuple[Path, Path | None]] = []
+    published: list[Path] = []
+    try:
+        for target, text in pairs:
+            with NamedTemporaryFile("w", dir=target.parent, encoding="utf-8", delete=False) as stream:
+                tmp = Path(stream.name)
+                stream.write(text)
+            staged.append((target, tmp))
+        if overwrite:
+            for target, _ in staged:
+                if target.exists():
+                    with NamedTemporaryFile("wb", dir=target.parent, delete=False) as bak_stream:
+                        bak = Path(bak_stream.name)
+                        bak_stream.write(target.read_bytes())
+                    backups.append((target, bak))
+                else:
+                    backups.append((target, None))
+        for target, tmp in staged:
+            if overwrite:
+                os.replace(tmp, target)
+            else:
+                os.link(tmp, target)
+            published.append(target)
+    except BaseException:
+        if overwrite:
+            for target, bak in reversed(backups):
+                if target in published:
+                    if bak is not None and bak.exists():
+                        os.replace(bak, target)
+                    else:
+                        target.unlink(missing_ok=True)
+        else:
+            for target in reversed(published):
+                target.unlink(missing_ok=True)
+        raise
+    finally:
+        for _, tmp in staged:
+            tmp.unlink(missing_ok=True)
+        for _, bak in backups:
+            if bak is not None:
+                bak.unlink(missing_ok=True)
 
 
 def _cell(value) -> str:
@@ -542,14 +645,7 @@ def export_report_pack(
     ):
         raise ValueError("report contains private paths or restricted standard fulltext")
     out.mkdir(parents=True, exist_ok=True)
-    new = not paths[0].exists()
-    _write_report_file(paths[0], data, overwrite=overwrite)
-    try:
-        _write_report_file(paths[1], markdown, overwrite=overwrite)
-    except BaseException:
-        if new:
-            paths[0].unlink(missing_ok=True)
-        raise
+    _publish_files([(paths[0], data), (paths[1], markdown)], overwrite=overwrite)
     return {
         "output_dir": str(out.resolve().relative_to(root))
         if out.resolve().is_relative_to(root)

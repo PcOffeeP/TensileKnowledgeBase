@@ -30,9 +30,11 @@
 ```bash
 git clone https://github.com/PcOffeeP/TensileKnowledgeBase.git
 cd TensileKnowledgeBase
+# 建议检出明确的提交哈希或发布标签以锁定代码基线，例如：
+# git checkout <commit_sha_or_tag>
 
-# 1) 按 uv.lock 安装核心依赖与开发测试工具
-uv sync --extra dev
+# 1) 按 uv.lock 严格锁定安装核心依赖与开发测试工具（不改写锁文件）
+uv sync --locked --extra dev
 
 # 2) 一键运行零残留准入检查（ruff + pytest + 临时库 init-db / doctor / audit --strict）
 bash scripts/verify_worktree.sh
@@ -42,7 +44,7 @@ bash scripts/verify_worktree.sh
 
 1. 安装曲线数值依赖：
    ```bash
-   uv sync --extra dev --extra curves
+   uv sync --locked --extra dev --extra curves
    ```
 2. 按需复制本机外部源配置模板（**勿提交至 Git**）：
    ```bash
@@ -60,17 +62,24 @@ bash scripts/verify_worktree.sh
    uv run tkb audit --strict
    ```
 
-### 2.3 路径 C：知识域与 Neo4j 图谱完整环境（按需启用）
+### 2.3 路径 C：知识域与 Neo4j 图谱环境准备与独立投影验证
+
+> **前置依赖说明**：`tkb kg sync-neo4j` 需读取已初始化的 SQLite 主库。若复用主工作区 `var/tensile_kb.db`，请先完成路径 B（至少执行 `uv run tkb init-db`）；若在**全新空克隆**中独立验证 Neo4j 投影，请按下方独立演示库步骤完整初始化并导入已审核夹具（完整联合查询流程见[案例 1](#案例-1测试标准判据与知识图谱联合核查gbt-2281-夹持根部断裂)）。
 
 ```bash
-# 按需安装混合检索（PyMuPDF / BM25 / Chroma / BGE-M3）与 Neo4j 驱动
-uv sync --extra dev --extra curves --extra rag --extra kg
+# 1) 按锁文件安装混合检索（PyMuPDF / BM25 / Chroma / BGE-M3）与 Neo4j 驱动
+uv sync --locked --extra dev --extra curves --extra rag --extra kg
 
-# 启动锁定版本的本地 Neo4j 5.26 容器（生产/共享环境请通过环境变量另设密码）
-docker compose up -d neo4j
+# 2) 启动锁定版本的本地 Neo4j 5.26 容器并等待 healthcheck 就绪（生产/共享环境请通过环境变量另设密码）
+docker compose up -d --wait neo4j
 
-# 同步双层 human_approved 图谱至独立命名空间（幂等同步并自动回收已撤销节点）
-uv run tkb kg sync-neo4j --namespace tensile_kb
+# 3) 在全新空克隆中独立初始化演示库并投影至独立命名空间（不污染默认主库）
+export TKB_DB_PATH=var/neo4j_demo.db
+uv run tkb init-db
+uv run tkb ingest standards --file <人工转正标准摘要.yaml>
+uv run tkb kg import --file <人工转正图谱快照.yaml>
+uv run tkb kg sync-neo4j --namespace neo4j_demo --json
+unset TKB_DB_PATH
 ```
 
 ---
@@ -124,7 +133,7 @@ uv run tkb kg sync-neo4j --namespace tensile_kb
   uv run tkb report export --index-dir var/indexes_case2 --output-dir var/reports/case2 --overwrite
   ```
 - **预期核查要点**：
-  - 检索命中返回 `origin_type: "parsed_table"`、`doi`、`page_no` 与 `matched_via_kg_chunk: true`；
+  - `--kg-sources-only` 将检索范围限定在图谱关联的 `clue_source_ids` 之内；当同一篇 OA 论文包含正文与三线表等多个切片时，可结合每条命中的 `matched_via_kg_chunk: true`、`origin_type: "parsed_table"`、`doi` 与 `page_no` 精确核查图谱断言绑定的三线表切片；
   - `summary.json` / `summary.md` 仅包含 `run_id`、`eval_set_version`、三路宏平均 `Recall@5` 及逐题 `numerator / denominator`、`gold_exceeds_top_k` 与 `theoretical_max_recall`，绝不含 `query`、`notes` 或论文原文。
 
 ### 案例 3：视觉基线、实测曲线特征提取、人工复核闭环与证据包审计
