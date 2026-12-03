@@ -68,12 +68,12 @@ _PUBLIC_URL_RE = re.compile(
 _FILE_URI_RE = re.compile(r"(?<![A-Za-z0-9])file:/", re.IGNORECASE)
 _WINDOWS_ABS_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[/\\]|\\\\[^\s/\\\"'`<>|]+\\")
 _TOKEN_SPLIT_RE = re.compile(r"[\s\"'`<>|,:;，；。！？、：=]+")
-_POSIX_SEG = r"[^\s/\"'`<>|,:;，；。！？：=()（）\[\]{}]+"
+_POSIX_SEG = r"[^\s/\"'`<>|,:;，；。！？()（）\[\]{}]+"
 _LEFT_BOUNDARY_ABS_MULTI_RE = re.compile(
     rf"(?:^|[\s\"'`<>|,:;，；。！？、：=（(\[\{{])/(?:{_POSIX_SEG}/)+{_POSIX_SEG}"
 )
 _CJK_LEADIN_ABS_MULTI_RE = re.compile(
-    rf"[在于见为从至]/(?:{_POSIX_SEG}/)+{_POSIX_SEG}"
+    rf"(?:文件在|副本在|路径在|地址在|位于|保存在|存放在|见于)/(?:{_POSIX_SEG}/)+{_POSIX_SEG}"
 )
 _POSIX_ABS_ROOT_RE = re.compile(
     r"^/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private|data|srv|usr|bin|sbin|lib|proc|sys)(?:/|$)",

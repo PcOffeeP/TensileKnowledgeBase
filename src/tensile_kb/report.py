@@ -424,15 +424,14 @@ def _read_regular_file_bytes(target: Path) -> bytes:
 
 
 def _lock_target_for_output(out_dir: Path, root: Path | None = None) -> Path:
-    """Return the shared, UID-independent parent directory anchor never removed on rollback."""
+    """Return the shared, UID- and parent-permission-independent output directory anchor."""
     del root
-    resolved = out_dir.resolve()
-    return resolved.parent
+    return out_dir.resolve()
 
 
 @contextmanager
 def _output_dir_lock(out_dir: Path, root: Path | None = None):
-    """Serialize all writers to the same output directory via a shared flock on its parent dir."""
+    """Serialize all writers to the same output directory via a shared flock on the directory itself."""
     if fcntl is None:
         raise RuntimeError("cross-process file locking (fcntl) is required for report export")
     anchor = _lock_target_for_output(out_dir, root)
@@ -444,7 +443,7 @@ def _output_dir_lock(out_dir: Path, root: Path | None = None):
         try:
             st = os.fstat(fd)
             if not stat.S_ISDIR(st.st_mode):
-                raise NotADirectoryError(f"report lock parent must be a directory: {anchor.name}")
+                raise NotADirectoryError(f"report output_dir must be a directory: {anchor.name}")
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
                 yield
@@ -809,31 +808,20 @@ def export_report_pack(
         if out.exists() and not out.is_dir():
             raise NotADirectoryError("output_dir must be a directory")
         paths = _validate_pack_targets(out, root=root, overwrite=overwrite, db_path=db_path)
-        created_out = not out.exists()
-        succeeded = False
-        try:
-            with sqlite_session(Path(db_path), readonly=True) as c:
-                c.execute("BEGIN")
-                payload = _collect(c, index_dir, root)
-            data = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
-            markdown = _render_markdown(payload)
-            if (
-                _has_private_path(payload)
-                or _local_path(payload)
-                or _has_private_path(markdown)
-                or _standard_fulltext(payload)
-                or _markdown_has_standard_fulltext(markdown)
-            ):
-                raise ValueError("report contains private paths or restricted standard fulltext")
-            out.mkdir(parents=True, exist_ok=True)
-            _publish_files([(paths[0], data), (paths[1], markdown)], overwrite=overwrite)
-            succeeded = True
-        finally:
-            if not succeeded and created_out:
-                try:
-                    out.rmdir()
-                except OSError:
-                    pass
+        with sqlite_session(Path(db_path), readonly=True) as c:
+            c.execute("BEGIN")
+            payload = _collect(c, index_dir, root)
+        data = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+        markdown = _render_markdown(payload)
+        if (
+            _has_private_path(payload)
+            or _local_path(payload)
+            or _has_private_path(markdown)
+            or _standard_fulltext(payload)
+            or _markdown_has_standard_fulltext(markdown)
+        ):
+            raise ValueError("report contains private paths or restricted standard fulltext")
+        _publish_files([(paths[0], data), (paths[1], markdown)], overwrite=overwrite)
     return {
         "output_dir": str(out.resolve().relative_to(root))
         if out.resolve().is_relative_to(root)

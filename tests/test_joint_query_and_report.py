@@ -307,6 +307,8 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
             "许可证：https://example.org/license（本地副本：/backup/实验室/LICENSE.pdf）",
             "许可证：https://example.org/license（本地副本=/backup/实验室/LICENSE.pdf）",
             "许可文件（/backup/实验室/LICENSE.pdf）",
+            "许可文件（/备份：实验室/LICENSE.pdf）",
+            "许可文件（/备份=实验室/LICENSE.pdf）",
             "许可文件在 /data/实验室/LICENSE.pdf",
             "许可文件在/data/实验室/LICENSE.pdf",
         )
@@ -326,11 +328,12 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
         assert bad_ingest.exit_code == 1
         assert "non-portable" in bad_ingest.output
 
-    # Valid public URL (including CJK parentheses) and relative paths (including /data/ and CJK parens)
-    # must pass ingest, export, and audit without false positives.
+    # Valid public URL (including CJK parentheses) and relative paths (including /data/, CJK parens,
+    # and words ending in 见 like 审阅意见/...) must pass ingest, export, and audit.
     good_note = (
-        "CC-BY-4.0；相对路径 实验数据（公开）/曲线/说明.pdf、实验数据/data/说明.pdf 与 "
-        "实验数据/实验室/曲线清单.csv，公开链接 https://example.org/实验数据（公开）/曲线/说明.pdf"
+        "CC-BY-4.0；相对路径 实验数据（公开）/曲线/说明.pdf、实验数据/data/说明.pdf、"
+        "审阅意见/实验数据/说明.pdf 与 实验数据/实验室/曲线清单.csv，"
+        "公开链接 https://example.org/实验数据（公开）/曲线/说明.pdf"
     )
     good_cfg = dump(
         tmp_path / "valid_cjk_rel_scalar.yaml",
@@ -348,15 +351,18 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
     exported_json = (clean_out / "summary.json").read_text()
     assert "实验数据（公开）/曲线/说明.pdf" in exported_json
     assert "实验数据/data/说明.pdf" in exported_json
+    assert "审阅意见/实验数据/说明.pdf" in exported_json
     assert "https://example.org/实验数据（公开）/曲线/说明.pdf" in exported_json
 
-    # Pre-existing DB rows with embedded absolute paths (URL+comment parens, paren-wrapped custom root,
-    # no-space OS root, or Unicode root) must be rejected by both export_report_pack and run_audit.
+    # Pre-existing DB rows with embedded absolute paths must be rejected by both export and audit
+    # without publishing any report files.
     for case_id, bad_text in (
         ("legacy_no_space", "https://doi.org/10.5281/zenodo.16815549，许可文件在/mnt/lab-private/LICENSE.pdf"),
         ("legacy_url_comment", "许可证：https://example.org/license（本地副本：/backup/实验室/LICENSE.pdf）"),
         ("legacy_url_eq", "许可证：https://example.org/license（本地副本=/backup/实验室/LICENSE.pdf）"),
         ("legacy_paren_custom", "许可文件（/backup/实验室/LICENSE.pdf）"),
+        ("legacy_seg_colon", "许可文件（/备份：实验室/LICENSE.pdf）"),
+        ("legacy_seg_eq", "许可文件（/备份=实验室/LICENSE.pdf）"),
         ("legacy_no_space_data", "许可文件在/data/实验室/LICENSE.pdf"),
         ("legacy_unicode", "许可文件在 /data/实验室/LICENSE.pdf"),
     ):
@@ -371,7 +377,7 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
         out = tmp_path / f"blocked_{case_id}"
         with pytest.raises(ValueError, match="private paths"):
             export_report_pack(case_db, out)
-        assert not out.exists()
+        assert list(out.iterdir()) == []
 
         polluted = tmp_path / f"polluted_{case_id}"
         polluted.mkdir()
@@ -383,13 +389,25 @@ def test_export_refuses_to_run_without_cross_process_lock(indexed, tmp_path, mon
     import tensile_kb.report as report_mod
 
     db, idx = indexed
-    out = tmp_path / "shared_dir"
-    # Lock anchor must be identical across different UIDs targeting the same shared directory.
+    restricted_parent = tmp_path / "restricted_parent"
+    restricted_parent.mkdir()
+    out = restricted_parent / "shared_dir"
+    out.mkdir()
+    # Lock anchor is the resolved output dir itself: identical across UIDs and requires no parent read.
     monkeypatch.setattr(os, "getuid", lambda: 1001)
     anchor_a = report_mod._lock_target_for_output(out)
     monkeypatch.setattr(os, "getuid", lambda: 1002)
     anchor_b = report_mod._lock_target_for_output(out)
-    assert anchor_a == anchor_b == out.resolve().parent
+    assert anchor_a == anchor_b == out.resolve()
+
+    if hasattr(os, "chmod") and (not hasattr(os, "geteuid") or os.geteuid() != 0):
+        restricted_parent.chmod(0o111)
+        try:
+            export_report_pack(db, out, index_dir=idx)
+            export_report_pack(db, out, index_dir=idx, overwrite=True)
+        finally:
+            restricted_parent.chmod(0o755)
+        assert (out / "summary.json").is_file() and (out / "summary.md").is_file()
 
     monkeypatch.setattr(report_mod, "fcntl", None)
     with pytest.raises(RuntimeError, match="cross-process file locking"):
@@ -771,7 +789,7 @@ def test_export_stage_write_failure_cleans_temp_files(indexed, tmp_path, monkeyp
     new_out = tmp_path / "pack_disk_full_new"
     with pytest.raises(OSError, match="No space left on device"):
         export_report_pack(db, new_out, index_dir=idx)
-    assert not new_out.exists()
+    assert list(new_out.iterdir()) == []
 
 
 def test_export_sanitizes_signed_source_uri_and_free_text_locator(graph, tmp_path, monkeypatch):
@@ -1031,7 +1049,7 @@ def test_export(indexed, tmp_path):
         )
     with pytest.raises(ValueError):
         export_report_pack(db, tmp_path / "bad")
-    assert not (tmp_path / "bad").exists()
+    assert list((tmp_path / "bad").iterdir()) == []
 
 
 @pytest.mark.parametrize("real_pdf", [False, True])
