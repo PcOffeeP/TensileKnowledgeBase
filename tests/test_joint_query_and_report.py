@@ -311,6 +311,7 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
             "许可文件（/备份=实验室/LICENSE.pdf）",
             "许可文件在 /data/实验室/LICENSE.pdf",
             "许可文件在/data/实验室/LICENSE.pdf",
+            "许可文件位于/data/实验室/LICENSE.pdf",
             "许可证见/data/实验室/LICENSE.pdf",
         )
     ):
@@ -366,6 +367,7 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
         ("legacy_seg_colon", "许可文件（/备份：实验室/LICENSE.pdf）"),
         ("legacy_seg_eq", "许可文件（/备份=实验室/LICENSE.pdf）"),
         ("legacy_no_space_data", "许可文件在/data/实验室/LICENSE.pdf"),
+        ("legacy_located_data", "许可文件位于/data/实验室/LICENSE.pdf"),
         ("legacy_license_see", "许可证见/data/实验室/LICENSE.pdf"),
         ("legacy_unicode", "许可文件在 /data/实验室/LICENSE.pdf"),
     ):

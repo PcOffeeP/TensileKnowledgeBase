@@ -74,7 +74,8 @@ _LEFT_BOUNDARY_ABS_MULTI_RE = re.compile(
 )
 _CJK_LEADIN_ABS_MULTI_RE = re.compile(
     rf"(?:(?:文件|副本|路径|地址|许可证|许可|协议)[在于见]"
-    rf"|(?:^|[\s\"'`<>|,:;，；。！？、：=（(\[\{{])(?:详见|参见|请见|位于|保存在|存放在|见于))"
+    rf"|位于|保存在|存放在|见于"
+    rf"|(?:^|[\s\"'`<>|,:;，；。！？、：=（(\[\{{])(?:详见|参见|请见))"
     rf"/(?:{_POSIX_SEG}/)+{_POSIX_SEG}"
 )
 _POSIX_ABS_ROOT_RE = re.compile(
