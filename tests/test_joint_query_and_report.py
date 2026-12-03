@@ -241,6 +241,54 @@ def test_export_overwrite_restore_failure_preserves_backup(indexed, tmp_path, mo
     assert extra_files[0].read_bytes() == old_json
 
 
+def test_export_overwrite_restore_and_cleanup_failure_reports_backup_via_cli(
+    indexed, tmp_path, monkeypatch
+):
+    db, idx = indexed
+    out = tmp_path / "pack_perm_revoked"
+    export_report_pack(db, out, index_dir=idx)
+    first = out / "summary.json"
+    second = out / "summary.md"
+    old_json = first.read_bytes()
+    old_md = second.read_bytes()
+
+    with sqlite_session(db) as c:
+        c.execute("UPDATE kg_assertions SET review_status='rejected'")
+
+    real_replace = os.replace
+    real_unlink = Path.unlink
+    revoked = False
+
+    def replace_then_revoke(src, dst):
+        nonlocal revoked
+        if not revoked:
+            revoked = True
+            return real_replace(src, dst)
+        raise PermissionError("directory write permission revoked")
+
+    def fail_unlink_when_revoked(self, missing_ok=False):
+        if revoked and self.parent == out:
+            raise PermissionError("cannot unlink after permission revoked")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "replace", replace_then_revoke)
+    monkeypatch.setattr(Path, "unlink", fail_unlink_when_revoked)
+
+    result = CliRunner().invoke(
+        app,
+        ["report", "export", "--db", str(db), "--index-dir", str(idx), "--output-dir", str(out), "--overwrite"],
+    )
+    assert result.exit_code == 1
+    assert "backup preserved at " in result.output
+    assert "cleanup errors:" in result.output
+
+    preserved_name = result.output.split("backup preserved at ", 1)[1].split(" ", 1)[0]
+    backup_path = out / preserved_name
+    assert backup_path.is_file()
+    assert backup_path.read_bytes() == old_json
+    assert second.read_bytes() == old_md
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX mkfifo required")
 def test_export_overwrite_rejects_fifo_without_blocking(indexed, tmp_path):
     db, idx = indexed
@@ -392,9 +440,9 @@ def test_export_sanitizes_signed_source_uri_and_free_text_locator(graph, tmp_pat
     assert ds_uris["doi_scalar_ds"] == "https://doi.org/10.5281/zenodo.16815549"
 
     locators = {c["assertion_id"]: c["evidence_locator"] for c in payload["kg_summary"]["approved_cases"]}
-    # Standard assertions resolve to their bound summary section enum (or None), never free text.
-    assert locators[doc["assertions"][0]["assertion_id"]] in {"scope_summary", "validity_notes", None}
-    assert locators[doc["assertions"][1]["assertion_id"]] in {"scope_summary", "validity_notes", None}
+    # Both standard fixtures match scope_summary chunks; verify exact bound section resolution.
+    assert locators[doc["assertions"][0]["assertion_id"]] == "scope_summary"
+    assert locators[doc["assertions"][1]["assertion_id"]] == "scope_summary"
     assert locators["oa_bad_locator"] is None
     assert locators["oa_good_locator"] == "Table 1"
     assert run_audit(db, results_dir=out).passed

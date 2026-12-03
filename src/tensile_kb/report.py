@@ -157,14 +157,20 @@ def _kg(c):
     names = {e["entity_id"]: e["canonical_name"] for e in snap["entities"]}
     sources = {s["source_id"]: s for s in snap["sources"]}
     chunk_ids = sorted(
-        {cid for a in snap["assertions"] for cid in a.get("evidence_chunk_ids", ())}
+        {
+            cid
+            for a in snap["assertions"]
+            if a["assertion_kind"] == "standard_rule"
+            for cid in a.get("evidence_chunk_ids", ())
+        }
     )
     chunk_sections: dict[str, str | None] = {}
-    if chunk_ids:
-        placeholders = ",".join("?" for _ in chunk_ids)
+    for start in range(0, len(chunk_ids), 500):
+        batch = chunk_ids[start : start + 500]
+        placeholders = ",".join("?" for _ in batch)
         for cid, section_path in c.execute(
             f"SELECT chunk_id, section_path FROM retrieval_chunks WHERE chunk_id IN ({placeholders})",
-            chunk_ids,
+            batch,
         ):
             chunk_sections[cid] = section_path
     cases = []
@@ -407,6 +413,17 @@ def _read_regular_file_bytes(target: Path) -> bytes:
         os.close(fd)
 
 
+def _unlink_best_effort(paths: list[Path]) -> list[str]:
+    """Remove temporary files one by one, collecting cleanup errors without masking callers."""
+    errors: list[str] = []
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            errors.append(f"{path.name} ({exc})")
+    return errors
+
+
 def _publish_files(pairs: list[tuple[Path, str]], *, overwrite: bool) -> None:
     """Stage all report artifacts before publishing, preserving backups if rollback fails."""
     staged: list[tuple[Path, Path]] = []
@@ -460,19 +477,27 @@ def _publish_files(pairs: list[tuple[Path, str]], *, overwrite: bool) -> None:
                             )
         else:
             for target in reversed(published):
-                target.unlink(missing_ok=True)
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError as unlink_exc:
+                    restore_failures.append(
+                        f"failed to remove partial {target.name} ({unlink_exc})"
+                    )
+        cleanup_errors = _unlink_best_effort(
+            [tmp for _, tmp in staged]
+            + [bak for _, bak in backups if bak is not None and bak not in preserved_backups]
+        )
         if restore_failures:
+            detail = "; ".join(restore_failures)
+            if cleanup_errors:
+                detail += f"; cleanup errors: {', '.join(cleanup_errors)}"
             raise RuntimeError(
-                "report overwrite failed and rollback could not restore prior files: "
-                + "; ".join(restore_failures)
+                f"report overwrite failed and rollback could not restore prior files: {detail}"
             ) from exc
         raise
-    finally:
-        for _, tmp in staged:
-            tmp.unlink(missing_ok=True)
-        for _, bak in backups:
-            if bak is not None and bak not in preserved_backups:
-                bak.unlink(missing_ok=True)
+    _unlink_best_effort(
+        [tmp for _, tmp in staged] + [bak for _, bak in backups if bak is not None]
+    )
 
 
 def _cell(value) -> str:
