@@ -1,6 +1,7 @@
 """Atomic snapshot reconciliation and the canonical approved projection."""
 
 import json
+import re
 from collections import Counter
 from pathlib import Path
 from uuid import uuid4
@@ -303,6 +304,15 @@ def fetch_approved_kg_snapshot(conn) -> dict:
     }
 
 
+def _contains_name(term, name):
+    if len(name) < 2:
+        return False
+    ascii_alnum = "[a-zA-Z0-9]"
+    left = f"(?<!{ascii_alnum})" if re.match(ascii_alnum, name[0]) else ""
+    right = f"(?!{ascii_alnum})" if re.match(ascii_alnum, name[-1]) else ""
+    return re.search(left + re.escape(name) + right, term) is not None
+
+
 def expand_kg(
     db_path, query, *, category=None, assertion_kind=None, direction="both", limit=50
 ) -> dict:
@@ -315,6 +325,10 @@ def expand_kg(
         assertion_kind = AssertionKind(assertion_kind)
     with sqlite_session(db_path, readonly=True) as conn:
         snap = fetch_approved_kg_snapshot(conn)
+    return _expand_snapshot(snap, query, term, category, assertion_kind, direction, limit)
+
+
+def _expand_snapshot(snap, query, term, category, assertion_kind, direction, limit, *, natural=False):
     entities = {e["entity_id"]: e for e in snap["entities"]}
     sources = {s["source_id"]: s for s in snap["sources"]}
     records = {r["record_id"]: r for r in snap["experiment_records"]}
@@ -323,9 +337,12 @@ def expand_kg(
         if category and e["category"] != category:
             continue
         names = [normalized(n) for n in (e["canonical_name"], *e["aliases"])]
-        if term in names or term == normalized(e["entity_id"]):
+        entity_id = normalized(e["entity_id"])
+        if natural:
+            names.append(entity_id)
+        if term in names or term == entity_id:
             exact.append(e)
-        elif any(term in n for n in names):
+        elif any(term in n or (natural and _contains_name(term, n)) for n in names):
             partial.append(e)
     matches = exact or partial
     ids = {e["entity_id"] for e in matches}

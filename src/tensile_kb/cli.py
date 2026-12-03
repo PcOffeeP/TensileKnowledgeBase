@@ -248,6 +248,40 @@ def cmd_kg_expand(query: str, category: str | None = None, assertion_kind: str |
             direction=direction, limit=limit)
 
 
+@kg_app.command("query")
+def cmd_kg_query(query: str, backend: str = "sqlite", index_dir: Path | None = None,
+                 mode: str = "hybrid", top_k: int = 5, candidate_top_k: int | None = None,
+                 category: str | None = None, assertion_kind: str | None = None,
+                 direction: str = "both", kg_limit: int = 50, material_class: str | None = None,
+                 source_kind: str | None = None, origin_type: str | None = None,
+                 kg_sources_only: bool = False, allow_draft_index: bool = False,
+                 uri: str | None = None, user: str | None = None, password: str | None = None,
+                 database: str = "neo4j", namespace: str = "tensile_kb", db: DbOption = None,
+                 as_json: JsonOption = False):
+    """Expand approved evidence and retrieve supporting chunks."""
+    from tensile_kb.kg.query import query_kg_and_rag
+
+    _report(query_kg_and_rag, as_json, _target(db), query, backend=backend, index_dir=index_dir,
+            mode=mode, top_k=top_k, candidate_top_k=candidate_top_k, category=category,
+            assertion_kind=assertion_kind, direction=direction, kg_limit=kg_limit,
+            material_class=material_class, source_kind=source_kind, origin_type=origin_type,
+            kg_sources_only=kg_sources_only, allow_draft_index=allow_draft_index, uri=uri,
+            user=user, password=password, database=database, namespace=namespace)
+
+
+report_app = typer.Typer(no_args_is_help=True)
+app.add_typer(report_app, name="report")
+
+
+@report_app.command("export")
+def cmd_report_export(output_dir: Path | None = None, index_dir: Path | None = None,
+                      overwrite: bool = False, db: DbOption = None, as_json: JsonOption = False):
+    """Publish the audited JSON and Markdown evidence summaries."""
+    from tensile_kb.report import export_report_pack
+
+    _report(export_report_pack, as_json, _target(db), output_dir, index_dir=index_dir, overwrite=overwrite)
+
+
 @kg_app.command("sync-neo4j")
 def cmd_kg_sync(uri: str | None = None, user: str | None = None, password: str | None = None,
                 database: str = "neo4j", namespace: str = "tensile_kb", dry_run: bool = False,

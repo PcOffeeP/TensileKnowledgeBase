@@ -1,0 +1,420 @@
+import json
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from test_curves_and_scalar import PEEK, SCALAR
+from test_kg_and_neo4j import FakeDriver, dump
+from test_visual_ingest_and_review import REAL, cli, csv_file, manifest, row
+from typer.testing import CliRunner
+
+from tensile_kb.audit import run_audit
+from tensile_kb.cli import app
+from tensile_kb.db.connection import sqlite_session
+from tensile_kb.kg.neo4j_sync import sync_neo4j
+from tensile_kb.kg.query import query_kg_and_rag
+from tensile_kb.knowledge.chunking import ParsedPage, ParsedTable
+from tensile_kb.knowledge.sources import ingest_papers
+from tensile_kb.report import export_report_pack
+from tensile_kb.retrieval.index import build_index
+
+pytest_plugins = ["test_kg_and_neo4j"]
+
+
+@pytest.fixture
+def indexed(graph, tmp_path):
+    db, doc, save = graph
+    doc["entities"][0]["aliases"].append("PeekAlias")
+    save()
+    idx = tmp_path / "index"
+    build_index(db, idx, dense_backend="local_hash")
+    return db, idx
+
+
+@pytest.mark.parametrize("mode", ["dense", "hybrid", "bm25"])
+def test_joint(indexed, mode):
+    db, idx = indexed
+
+    def query(q, **kw):
+        return query_kg_and_rag(db, q, index_dir=idx, mode=mode, **kw)
+
+    r = query("请说明GB/T 228.1夹持根部断裂", kg_sources_only=True)
+    assert r["backend"] == "sqlite" and r["kg_expanded"]
+    assert r["clue_terms"] and r["retrieval_query"].endswith(" ".join(r["clue_terms"]))
+    assert r["hits"] and all(h["kg_supported"] and not h["fulltext_allowed"] for h in r["hits"])
+    assert any(h["matched_via_kg_chunk"] and h["supporting_assertion_ids"] for h in r["hits"])
+    assert query("peekalias-cf20")["matched_entities"]
+    assert any(
+        e["category"] == "visual_phenomenon"
+        for e in query("发生夹持处断裂时怎么办")["matched_entities"]
+    )
+    fallback = query("peekaliasxyz")
+    assert not fallback["matched_entities"] and not fallback["kg_expanded"]
+    if mode == "hybrid":
+        assert fallback["hits"] and not any(h["kg_supported"] for h in fallback["hits"])
+    assert not query("peekaliasxyz", kg_sources_only=True)["hits"]
+
+
+class QueryDriver(FakeDriver):
+    def run(self, statement, **params):
+        if "RETURN s.snapshot_sha256 AS snapshot_sha256, s.epoch AS epoch" in statement:
+            return SimpleNamespace(single=lambda: self.sync_states.get(params["state_uid"]))
+        if not statement.startswith("MATCH (a:TKBAssertion:Assertion"):
+            return super().run(statement, **params)
+        ns = params["namespace"]
+        active = "{tkb_namespace: $namespace, tkb_active: true}"
+        managed = "{tkb_managed: true, tkb_namespace: $namespace}"
+
+        def visible(key, label):
+            n = self.nodes[key]
+            return label in self.node_labels[key] and n["tkb_active"] and n["tkb_namespace"] == ns
+
+        rows = []
+        for key, a in self.nodes.items():
+            if not visible(key, "Assertion"):
+                continue
+            item = {"assertion": a}
+            for rel, col, label, var in [
+                ("SUBJECT", "subject", "Entity", "sub"),
+                ("OBJECT", "object", "Entity", "obj"),
+                ("SUPPORTED_BY", "source", "Source", "s"),
+                ("OBSERVED_IN", "record", "ExperimentRecord", "r"),
+            ]:
+                assert f"(a)-[:{rel} {managed}]->({var}:TKB{label}:{label} {active})" in statement
+                targets = [
+                    self.nodes[dst]
+                    for uid, t, dst, owner in self.edges
+                    if uid == key[1] and t == rel and owner == ns and visible(dst, label)
+                ]
+                item[col] = targets[0] if targets else None
+            if item["subject"] and item["object"]:
+                rows.append(item)
+        return rows
+
+
+def test_neo4j(indexed):
+    db, idx = indexed
+    driver = QueryDriver()
+
+    def query(driver):
+        return query_kg_and_rag(db, "GB/T 228.1", index_dir=idx, driver=driver, backend="neo4j")
+
+    with pytest.raises(RuntimeError, match="sync-neo4j"):
+        query(driver)
+    sync_neo4j(db, driver=driver)
+    result = query(driver)
+    expected = query_kg_and_rag(db, "GB/T 228.1", index_dir=idx)
+    assert result == dict(expected, backend="neo4j", namespace="tensile_kb")
+    lost = driver.edges.pop()
+    with pytest.raises(RuntimeError):
+        query(driver)
+    driver.edges.add(lost)
+    with sqlite_session(db) as c:
+        c.execute("UPDATE kg_assertions SET review_status='rejected'")
+    with pytest.raises(RuntimeError, match="sync-neo4j"):
+        query(driver)
+
+    def unavailable(**kw):
+        raise OSError("offline")
+
+    driver.session = unavailable
+    with pytest.raises(RuntimeError, match="offline"):
+        query(driver)
+    result = query_kg_and_rag(db, "GB/T 228.1", index_dir=idx)
+    assert not result["assertions"] and not result["clue_terms"]
+
+
+def test_gates(indexed, monkeypatch):
+    db, idx = indexed
+    build_index(db, idx, include_draft=True, dense_backend="local_hash")
+    with pytest.raises(ValueError, match="formal"):
+        query_kg_and_rag(db, "test", index_dir=idx)
+    assert query_kg_and_rag(db, "test", index_dir=idx, allow_draft_index=True)["warning"]
+    monkeypatch.setitem(sys.modules, "neo4j", None)
+    with pytest.raises(ImportError):
+        query_kg_and_rag(db, "test", backend="neo4j", index_dir=idx)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"mode": "all"},
+        {"top_k": 0},
+        {"candidate_top_k": 0},
+        {"kg_limit": 0},
+        {"direction": "sideways"},
+        {"category": "bogus"},
+        {"assertion_kind": "unknown"},
+        {"backend": "neo4j", "namespace": ":"},
+        {"backend": "neo4j", "database": " "},
+    ],
+)
+def test_options(indexed, options):
+    db, idx = indexed
+    with pytest.raises(ValueError):
+        query_kg_and_rag(db, "test", index_dir=idx, **options)
+
+
+def test_export_collision_and_rollback(indexed, tmp_path, monkeypatch):
+    db, idx = indexed
+    out = tmp_path / "pack"
+    out.mkdir()
+    second = out / "summary.md"
+    second.write_text("existing")
+    with pytest.raises(FileExistsError):
+        export_report_pack(db, out, index_dir=idx)
+    assert second.read_text() == "existing" and not (out / "summary.json").exists()
+    second.unlink()
+    link = os.link
+
+    def race(src, dst):
+        if dst == second:
+            second.write_text("competing writer")
+        return link(src, dst)
+
+    monkeypatch.setattr(os, "link", race)
+    with pytest.raises(FileExistsError):
+        export_report_pack(db, out, index_dir=idx)
+    assert second.read_text() == "competing writer" and list(out.iterdir()) == [second]
+
+
+def test_export(indexed, tmp_path):
+    db, idx = indexed
+    root = tmp_path / "project"
+    out = root / "docs/results"
+    result = export_report_pack(db, project_root=root, index_dir=idx)
+    assert result["output_dir"] == "docs/results"
+    payload = json.loads((out / "summary.json").read_text())
+    assert len(payload["table_counts"]) == 12 and payload["audit"]["passed"]
+    assert payload["kg_summary"]["approved_snapshot_counts"]["assertions"] == 36
+    assert payload["retrieval_and_eval"]["active_index"]["embedding_model"] == "local_hash_v1"
+    assert "embedding_revision" in payload["retrieval_and_eval"]["active_index"]
+    md = (out / "summary.md").read_text()
+    assert "evidence_quote" not in md and "## 4. 公开实测曲线质检汇总与逐文件明细" in md
+    assert run_audit(db, results_dir=out).passed
+    with pytest.raises(FileExistsError):
+        export_report_pack(db, project_root=root)
+    with pytest.raises(PermissionError):
+        export_report_pack(db, root / "src", project_root=root)
+    with pytest.raises(PermissionError):
+        export_report_pack(db, root.parent / "TensileAgent-Finetune", project_root=root)
+    with pytest.raises(NotADirectoryError):
+        export_report_pack(db, db)
+    alias = tmp_path / "alias"
+    alias.mkdir()
+    os.link(db, alias / "summary.md")
+    with pytest.raises(ValueError, match="database"):
+        export_report_pack(db, alias, overwrite=True)
+    assert not (alias / "summary.json").exists()
+    with sqlite_session(db) as c:
+        c.execute(
+            "INSERT INTO datasets(dataset_id,name,data_modality,origin,source_uri) VALUES('evil','evil','video_only','real_experiment','/Users/private/file')"
+        )
+    with pytest.raises(ValueError):
+        export_report_pack(db, tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+
+
+@pytest.mark.parametrize("real_pdf", [False, True])
+def test_oa_table(graph, tmp_path, monkeypatch, real_pdf):
+    db, doc, save = graph
+    claim = doc["assertions"][0]
+    papers = tmp_path / "papers"
+    papers.mkdir()
+    pdf = papers / "fixture.pdf"
+    if real_pdf:
+        fitz = pytest.importorskip("fitz")
+        with fitz.open() as document:
+            document.new_page().insert_text((50, 60), "Introduction")
+            page = document.new_page()
+            page.insert_text((50, 110), "Table 1 Tensile properties")
+            for y in (125, 155, 215):
+                page.draw_rect(fitz.Rect(48, y, 440, y + 0.8), fill=(0, 0, 0), width=0)
+            for y, cells in zip(
+                (145, 178, 200),
+                [("Material", "UTS (MPa)"), ("PEEK", "95"), ("Steel", "850")],
+                strict=True,
+            ):
+                for x, cell in zip((50, 220), cells, strict=True):
+                    page.insert_text((x, y), cell)
+            document.save(pdf)
+    else:
+        pdf.write_bytes(b"layout fixture")
+
+        def layout(data):
+            assert data == b"layout fixture"
+            return [
+                ParsedPage(2, [ParsedTable("Table 1", [["Material", "UTS (MPa)"], ["PEEK", "95"]])])
+            ]
+
+        monkeypatch.setattr("tensile_kb.knowledge.chunking.extract_pdf_pages_pymupdf", layout)
+    entry = {
+        "source_id": "paper",
+        "title": "OA fixture",
+        "doi": "10.1234/peek",
+        "year": 2024,
+        "review_status": "human_approved",
+        "reviewed_at": "2025-01-01",
+        "reviewer": "fixture",
+        "license_note": "CC BY",
+        "fulltext_allowed": True,
+        "local_rel_path": pdf.name,
+    }
+    ingest_papers(db, dump(tmp_path / "oa.yaml", {"papers": [entry]}), papers_dir=papers)
+    with sqlite_session(db, readonly=True) as c:
+        (chunk_id,) = c.execute(
+            "SELECT chunk_id FROM retrieval_chunks WHERE source_id='paper' AND origin_type='parsed_table'"
+        ).fetchone()
+    claim.update(
+        assertion_kind="literature_claim",
+        source_id="paper",
+        source_kind="oa_paper",
+        evidence_quote="PEEK | 95",
+        evidence_locator="Table 1",
+        qualifiers={"chunk_id": chunk_id},
+    )
+    doc["assertions"] = [claim]
+    save()
+    idx = tmp_path / "index"
+    build_index(db, idx, dense_backend="local_hash")
+    hit = cli(
+        "kg", "query", claim["subject_id"], "--index-dir", idx, "--db", db, "--kg-sources-only"
+    )["hits"][0]
+    assert (hit["origin_type"], hit["doi"], hit["page_no"], hit["matched_via_kg_chunk"]) == (
+        "parsed_table",
+        "10.1234/peek",
+        2,
+        True,
+    )
+    questions = dump(
+        tmp_path / "questions.yaml",
+        {
+            "eval_set_version": "v1",
+            "questions": [
+                {
+                    "question_id": "q",
+                    "query": "UTS PEEK private-query",
+                    "gold_source_ids": ["paper"],
+                }
+            ],
+        },
+    )
+    run = cli("eval", "run", "--eval-set", questions, "--index-dir", idx, "--db", db)
+    assert run["top_k"] == 5 and run["hybrid_recall_at_k"] == 1
+    out = tmp_path / "report"
+    export_report_pack(db, out, index_dir=idx)
+    data = (out / "summary.json").read_text()
+    latest = json.loads(data)["retrieval_and_eval"]["latest_eval_run"]
+    assert latest["run_id"] == run["run_id"] and latest["per_question"][0]["hybrid"] == {
+        "numerator": 1,
+        "denominator": 1,
+    }
+    assert "private-query" not in data and "PEEK | 95" not in data
+    with sqlite_session(db) as c:
+        c.execute("UPDATE knowledge_sources SET review_status='rejected' WHERE source_id='paper'")
+    build_index(db, idx, dense_backend="local_hash")
+    result = query_kg_and_rag(db, claim["subject_id"], index_dir=idx)
+    assert not result["assertions"] and not result["clue_dois"]
+
+
+def test_mechanical_evidence_pack(tmp_path):
+    pytest.importorskip("numpy")
+    db = tmp_path / "kb.db"
+    real = csv_file(tmp_path / "real.csv", [row(video_path="measured/v.mp4")])
+    syn = csv_file(tmp_path / "syn.csv", [row()])
+    cli(
+        "ingest",
+        "visual",
+        "--db",
+        db,
+        "--real-csv",
+        real,
+        "--synthetic-csv",
+        syn,
+        "--synthetic-manifest",
+        manifest(tmp_path / "manifest.json", syn),
+    )
+    inputs = tmp_path / "curves"
+    inputs.mkdir()
+    (inputs / "machine.csv").write_text(
+        "strain,stress\n.0005,2\n.001,4\n.0015,6\n.002,8\n.0025,10\n.01,80\n.02,61\n.03,95\n.04,50\n"
+    )
+    cfg = dump(
+        tmp_path / "machine.yaml",
+        dict(yaml.safe_load(PEEK.read_text()), strain_method="crosshead_displacement"),
+    )
+    cli(
+        "ingest",
+        "curves",
+        "--config",
+        cfg,
+        "--input-dir",
+        inputs,
+        "--channels-dir",
+        tmp_path / "channels",
+        "--db",
+        db,
+    )
+    scalar = tmp_path / "scalar.csv"
+    scalar.write_text("temperature,strength\n350,95\n")
+    cli("ingest", "scalar", "--config", SCALAR, "--file", scalar, "--db", db)
+    cli(
+        "review",
+        "decide",
+        REAL,
+        "--verdict",
+        "invalid",
+        "--reviewer",
+        "tester",
+        "--rationale",
+        "checked",
+        "--db",
+        db,
+    )
+    out = tmp_path / "results"
+    cli("report", "export", "--db", db, "--output-dir", out)
+    data = (out / "summary.json").read_text()
+    p = json.loads(data)
+    assert "normalized_channels_path" not in data
+    (curve,) = p["curve_qc"]["records"]
+    assert (
+        curve["strain_method"] == "crosshead_displacement" and curve["slope_is_apparent_crosshead"]
+    )
+    assert curve["auto_flags"] == ["curve_pre_peak_load_drop"] and curve[
+        "linear_slope_mpa"
+    ] == pytest.approx(4000)
+    assert (
+        p["experiment_summary"]["paired_self_test_count"] == 0
+        and p["table_counts"]["experiment_records"] == 3
+    )
+    assert p["scalar_summary"][0]["count"] == 1 and len(p["ingest_batches"]) == 4
+    assert all(len(b["source_sha256"]) == 64 for b in p["ingest_batches"])
+    reviews = p["review_summary"]
+    assert reviews["real_and_public"]["effective_human_verdicts"]["invalid"] == 1
+    assert reviews["synthetic_geometry"]["effective_human_verdicts"]["invalid"] == 0
+    assert reviews["synthetic_geometry"]["pending_human_review_count"] == 1
+    assert run_audit(db, results_dir=out).passed
+    assert CliRunner().invoke(app, ["audit", "--strict", "--db", str(db)]).exit_code == 0
+
+
+def test_cli(indexed, tmp_path):
+    db, idx = indexed
+    runner = CliRunner()
+    for args in [
+        ["kg", "query", "GB/T 228.1", "--index-dir", str(idx)],
+        ["report", "export", "--output-dir", str(tmp_path / "pack")],
+    ]:
+        result = runner.invoke(app, [*args, "--db", str(db), "--json"])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)
+    assert (
+        runner.invoke(app, ["kg", "query", "x", "--backend", "bad", "--db", str(db)]).exit_code == 1
+    )
+    assert (
+        runner.invoke(
+            app, ["report", "export", "--output-dir", str(tmp_path / "pack"), "--db", str(db)]
+        ).exit_code
+        == 1
+    )

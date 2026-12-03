@@ -77,14 +77,31 @@ class Retriever:
             self.score_dense = scorer(self.directory, self.manifest, self.embedder)
         return self.score_dense(query, ids, filters)
 
-    def ranked(self, query, filters, limit, *, mode="hybrid", min_unique_sources=None):
+    def ranked(
+        self,
+        query,
+        filters,
+        limit,
+        *,
+        mode="hybrid",
+        min_unique_sources=None,
+        allowed_source_ids: set[str] | frozenset[str] | None = None,
+    ):
         if limit < 1:
             raise ValueError("candidate_top_k must be positive")
         docs = self.store["docs"]
-        ids = [i for i, d in docs.items() if all(d["metadata"][k] == v for k, v in filters.items())]
+        ids = [
+            i
+            for i, d in docs.items()
+            if all(d["metadata"][k] == v for k, v in filters.items())
+            and (allowed_source_ids is None or d["metadata"]["source_id"] in allowed_source_ids)
+        ]
         want_dense = mode in {"dense", "hybrid", "all"}
         want_bm25 = mode in {"bm25", "hybrid", "all"}
-        dense = self._score_dense(query, ids, filters) if want_dense else {}
+        dense_filters = dict(filters)
+        if allowed_source_ids and "source_id" not in dense_filters:
+            dense_filters["source_id"] = {"$in": sorted(allowed_source_ids)}
+        dense = self._score_dense(query, ids, dense_filters) if want_dense else {}
         bm25 = self._score_bm25(query, ids) if want_bm25 else {}
 
         if mode == "bm25":
@@ -196,13 +213,17 @@ def search(
             mode=mode,
         )
         selected = ranked[mode][:top_k]
-        for hit in selected:
-            row = conn.execute(
-                """SELECT c.*, s.source_kind, s.title, s.standard_code,
-                                 s.standard_version, s.doi, s.year, s.review_status FROM retrieval_chunks c
-                                 JOIN knowledge_sources s USING(source_id) WHERE chunk_id=?""",
-                (hit["chunk_id"],),
-            ).fetchone()
-            hit.update({k: row[k] for k in FIELDS})
-            hit["corpus_scope"] = engine.manifest["corpus_scope"]
-        return selected
+        return hydrate_hits(conn, selected, engine.manifest["corpus_scope"])
+
+
+def hydrate_hits(conn, selected, scope):
+    for hit in selected:
+        row = conn.execute(
+            """SELECT c.*, s.source_kind, s.title, s.standard_code,
+                             s.standard_version, s.doi, s.year, s.review_status FROM retrieval_chunks c
+                             JOIN knowledge_sources s USING(source_id) WHERE chunk_id=?""",
+            (hit["chunk_id"],),
+        ).fetchone()
+        hit.update({k: row[k] for k in FIELDS})
+        hit["corpus_scope"] = scope
+    return selected

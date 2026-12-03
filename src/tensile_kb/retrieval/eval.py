@@ -237,11 +237,7 @@ def _recall(value):
     return value
 
 
-def export_eval_report(run, path, *, project_root=None, overwrite=False, protected_paths=()):
-    """Export only identifiers and numeric metrics; never query, notes, or retrieved text."""
-    path = _validate_export_target(
-        path, project_root=project_root, overwrite=overwrite, protected_paths=protected_paths
-    )
+def safe_eval_summary(run):
     summary = {k: run[k] for k in ("run_id", "eval_set_version", "generation_id", "corpus_sha256")}
     summary["top_k"] = int(run["top_k"])
     for mode in MODES:
@@ -264,6 +260,15 @@ def export_eval_report(run, path, *, project_root=None, overwrite=False, protect
     ]
     if any(not re.fullmatch(r"[\w.-]{1,128}", s) for s in ids):
         raise ValueError("report identifiers must be publication safe")
+    return summary
+
+
+def export_eval_report(run, path, *, project_root=None, overwrite=False, protected_paths=()):
+    """Export only identifiers and numeric metrics; never query, notes, or retrieved text."""
+    path = _validate_export_target(
+        path, project_root=project_root, overwrite=overwrite, protected_paths=protected_paths
+    )
+    summary = safe_eval_summary(run)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.suffix == ".json":
         _write_report_file(path, json.dumps(summary, ensure_ascii=False, indent=2), overwrite=overwrite)

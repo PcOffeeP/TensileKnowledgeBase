@@ -197,6 +197,31 @@ def _scan_results(directory: Path, unreadable: list[str]) -> AuditCheck:
     return AuditCheck("results_dir_compliance", not violations, ", ".join(violations))
 
 
+def database_checks(conn):
+    checks = []
+    try:
+        scripts = migration_scripts()
+        checks.append(
+            AuditCheck(
+                "schema_migrations_valid", verify_history(conn, scripts) == len(scripts)
+            )
+        )
+    except (RuntimeError, sqlite3.Error) as exc:
+        checks.append(AuditCheck("schema_migrations_valid", False, str(exc)))
+    try:
+        fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
+        detail = ", ".join(f"{r[0]}->{r[2]}" for r in fk_rows[:5])
+        checks.append(AuditCheck("foreign_key_integrity", not fk_rows, detail))
+    except sqlite3.Error as exc:
+        checks.append(AuditCheck("foreign_key_integrity", False, str(exc)))
+    for name, query in _QUERIES.items():
+        try:
+            checks.append(AuditCheck(name, conn.execute(query).fetchone() is None))
+        except sqlite3.Error as exc:
+            checks.append(AuditCheck(name, False, str(exc)))
+    return checks
+
+
 def run_audit(
     db_path: Path, project_root: Path | None = None, *, results_dir: Path | None = None
 ) -> AuditReport:
@@ -205,26 +230,7 @@ def run_audit(
         try:
             with sqlite_session(db_path, readonly=True) as conn:
                 conn.execute("BEGIN")
-                try:
-                    scripts = migration_scripts()
-                    checks.append(
-                        AuditCheck(
-                            "schema_migrations_valid", verify_history(conn, scripts) == len(scripts)
-                        )
-                    )
-                except (RuntimeError, sqlite3.Error) as exc:
-                    checks.append(AuditCheck("schema_migrations_valid", False, str(exc)))
-                try:
-                    fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
-                    detail = ", ".join(f"{r[0]}->{r[2]}" for r in fk_rows[:5])
-                    checks.append(AuditCheck("foreign_key_integrity", not fk_rows, detail))
-                except sqlite3.Error as exc:
-                    checks.append(AuditCheck("foreign_key_integrity", False, str(exc)))
-                for name, query in _QUERIES.items():
-                    try:
-                        checks.append(AuditCheck(name, conn.execute(query).fetchone() is None))
-                    except sqlite3.Error as exc:
-                        checks.append(AuditCheck(name, False, str(exc)))
+                checks.extend(database_checks(conn))
         except (RuntimeError, sqlite3.Error, OSError) as exc:
             checks.append(AuditCheck("database_readable", False, str(exc)))
     unreadable = []
