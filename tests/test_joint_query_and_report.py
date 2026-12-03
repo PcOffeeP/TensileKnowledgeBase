@@ -304,8 +304,11 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
             "CC-BY-4.0；许可文件在 /mnt/lab-private/LICENSE.pdf",
             "https://doi.org/10.5281/zenodo.16815549，许可文件在/mnt/lab-private/LICENSE.pdf",
             "许可证：https://example.org/license（本地副本：/mnt/lab-private/LICENSE.pdf）",
+            "许可证：https://example.org/license（本地副本：/backup/实验室/LICENSE.pdf）",
+            "许可证：https://example.org/license（本地副本=/backup/实验室/LICENSE.pdf）",
             "许可文件（/backup/实验室/LICENSE.pdf）",
             "许可文件在 /data/实验室/LICENSE.pdf",
+            "许可文件在/data/实验室/LICENSE.pdf",
         )
     ):
         bad_cfg = dump(
@@ -351,8 +354,10 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
     # no-space OS root, or Unicode root) must be rejected by both export_report_pack and run_audit.
     for case_id, bad_text in (
         ("legacy_no_space", "https://doi.org/10.5281/zenodo.16815549，许可文件在/mnt/lab-private/LICENSE.pdf"),
-        ("legacy_url_comment", "许可证：https://example.org/license（本地副本：/mnt/lab-private/LICENSE.pdf）"),
+        ("legacy_url_comment", "许可证：https://example.org/license（本地副本：/backup/实验室/LICENSE.pdf）"),
+        ("legacy_url_eq", "许可证：https://example.org/license（本地副本=/backup/实验室/LICENSE.pdf）"),
         ("legacy_paren_custom", "许可文件（/backup/实验室/LICENSE.pdf）"),
+        ("legacy_no_space_data", "许可文件在/data/实验室/LICENSE.pdf"),
         ("legacy_unicode", "许可文件在 /data/实验室/LICENSE.pdf"),
     ):
         case_db = tmp_path / f"{case_id}.db"
@@ -378,6 +383,14 @@ def test_export_refuses_to_run_without_cross_process_lock(indexed, tmp_path, mon
     import tensile_kb.report as report_mod
 
     db, idx = indexed
+    out = tmp_path / "shared_dir"
+    # Lock anchor must be identical across different UIDs targeting the same shared directory.
+    monkeypatch.setattr(os, "getuid", lambda: 1001)
+    anchor_a = report_mod._lock_target_for_output(out)
+    monkeypatch.setattr(os, "getuid", lambda: 1002)
+    anchor_b = report_mod._lock_target_for_output(out)
+    assert anchor_a == anchor_b == out.resolve().parent
+
     monkeypatch.setattr(report_mod, "fcntl", None)
     with pytest.raises(RuntimeError, match="cross-process file locking"):
         export_report_pack(db, tmp_path / "no_flock", index_dir=idx)
@@ -437,7 +450,7 @@ out = Path({str(out)!r})
 saw = Path({str(b_saw_contention)!r})
 entered = Path({str(b_entered_publish)!r})
 anchor = _lock_target_for_output(out, find_project_root())
-fd = os.open(anchor, os.O_CREAT | os.O_RDWR, 0o600)
+fd = os.open(anchor, os.O_RDONLY)
 try:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -497,46 +510,45 @@ export_report_pack(Path({str(db_b)!r}), out, overwrite=True)
 
 
 def test_export_first_failure_rollback_does_not_break_waiting_process(indexed, tmp_path):
-    """When A fails and removes a newly created dir inside the stable lock, waiting B still succeeds."""
+    """When A creates output_dir, writes summary.json, then fails on summary.md and removes the
+    new empty directory inside the shared parent lock, waiting B still publishes a clean pack."""
     db_good, idx = indexed
-    db_bad = tmp_path / "bad_first.db"
-    db_bad.write_bytes(db_good.read_bytes())
-    with sqlite_session(db_bad) as c:
-        c.execute(
-            "INSERT INTO datasets(dataset_id,name,data_modality,origin,source_uri,license_note) "
-            "VALUES('bad_ds','bad','scalar_table','public_dataset',"
-            "'https://doi.org/10.5281/zenodo.16815549','许可文件（/backup/实验室/LICENSE.pdf）')"
-        )
-
     out = tmp_path / "brand_new_pack"
     tmp_a = tmp_path / "first_tmp_a"
     tmp_b = tmp_path / "first_tmp_b"
     tmp_a.mkdir()
     tmp_b.mkdir()
-    a_locked = tmp_path / "a_locked.flag"
+    a_first_linked = tmp_path / "a_first_linked.flag"
     release_a = tmp_path / "release_first_a.flag"
     b_blocked = tmp_path / "b_blocked.flag"
 
     script_a = f"""
-import time
+import os, time
 from pathlib import Path
 import tensile_kb.report as report_mod
 
-a_locked = Path({str(a_locked)!r})
+out = Path({str(out)!r})
+a_first_linked = Path({str(a_first_linked)!r})
 release_a = Path({str(release_a)!r})
-real_collect = report_mod._collect
+real_link = os.link
+seen = False
 
-def gated_collect(*args, **kwargs):
-    a_locked.write_text("1")
-    deadline = time.monotonic() + 5.0
-    while not release_a.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    return real_collect(*args, **kwargs)
+def fail_second_link(src, dst):
+    global seen
+    if Path(dst) == out / "summary.json" and not seen:
+        seen = True
+        res = real_link(src, dst)
+        a_first_linked.write_text("1")
+        deadline = time.monotonic() + 5.0
+        while not release_a.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return res
+    raise OSError("simulated publish failure on summary.md")
 
-report_mod._collect = gated_collect
+os.link = fail_second_link
 try:
-    report_mod.export_report_pack(Path({str(db_bad)!r}), Path({str(out)!r}), index_dir=Path({str(idx)!r}))
-except ValueError:
+    report_mod.export_report_pack(Path({str(db_good)!r}), out, index_dir=Path({str(idx)!r}))
+except OSError:
     raise SystemExit(7)
 raise SystemExit(1)
 """
@@ -549,7 +561,7 @@ from tensile_kb.report import _lock_target_for_output, export_report_pack
 out = Path({str(out)!r})
 b_blocked = Path({str(b_blocked)!r})
 anchor = _lock_target_for_output(out, find_project_root())
-fd = os.open(anchor, os.O_CREAT | os.O_RDWR, 0o600)
+fd = os.open(anchor, os.O_RDONLY)
 try:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -567,10 +579,11 @@ export_report_pack(Path({str(db_good)!r}), out, index_dir=Path({str(idx)!r}))
     proc_b = None
     try:
         deadline = time.monotonic() + 5.0
-        while not a_locked.exists() and time.monotonic() < deadline:
+        while not a_first_linked.exists() and time.monotonic() < deadline:
             assert proc_a.poll() is None, f"process A exited early: {proc_a.returncode}"
             time.sleep(0.01)
-        assert a_locked.exists()
+        assert a_first_linked.exists()
+        assert (out / "summary.json").exists()
 
         proc_b = subprocess.Popen([sys.executable, "-c", script_b], env={**os.environ, "TMPDIR": str(tmp_b)})
         deadline = time.monotonic() + 5.0

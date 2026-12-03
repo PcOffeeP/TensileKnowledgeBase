@@ -61,16 +61,19 @@ _QUERIES = {
 
 _PRIVATE_PATH_RE = re.compile(r"/Users/|/home/|[A-Za-z]:[/\\]+Users[/\\]+", re.IGNORECASE)
 _PUBLIC_URL_RE = re.compile(
-    r"(?:https?://(?:[^\s\"'`<>|，；。！？、：()（）]|[(（](?!/|[^)）]*[：:])[^)）\s\"'`<>|，；。！？、]*[)）])+|"
+    r"(?:https?://(?:[^\s\"'`<>|，；。！？、：()（）]|[(（](?!/|[^)）]*[：:=])[^)）\s\"'`<>|，；。！？、=]*[)）])+|"
     r"external://[A-Za-z0-9][A-Za-z0-9._-]{0,63})",
     re.IGNORECASE,
 )
 _FILE_URI_RE = re.compile(r"(?<![A-Za-z0-9])file:/", re.IGNORECASE)
 _WINDOWS_ABS_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[/\\]|\\\\[^\s/\\\"'`<>|]+\\")
-_TOKEN_SPLIT_RE = re.compile(r"[\s\"'`<>|,:;，；。！？、=]+")
-_POSIX_SEG = r"[^\s/\"'`<>|,:;，；。！？()（）\[\]{}]+"
+_TOKEN_SPLIT_RE = re.compile(r"[\s\"'`<>|,:;，；。！？、：=]+")
+_POSIX_SEG = r"[^\s/\"'`<>|,:;，；。！？：=()（）\[\]{}]+"
 _LEFT_BOUNDARY_ABS_MULTI_RE = re.compile(
-    rf"(?:^|[\s\"'`<>|,:;，；。！？、=（(\[\{{])/(?:{_POSIX_SEG}/)+{_POSIX_SEG}"
+    rf"(?:^|[\s\"'`<>|,:;，；。！？、：=（(\[\{{])/(?:{_POSIX_SEG}/)+{_POSIX_SEG}"
+)
+_CJK_LEADIN_ABS_MULTI_RE = re.compile(
+    rf"[在于见为从至]/(?:{_POSIX_SEG}/)+{_POSIX_SEG}"
 )
 _POSIX_ABS_ROOT_RE = re.compile(
     r"^/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private|data|srv|usr|bin|sbin|lib|proc|sys)(?:/|$)",
@@ -103,6 +106,7 @@ def _string_has_local_or_private_path(text: str) -> bool:
     if (
         _WINDOWS_ABS_RE.search(scrubbed) is not None
         or _LEFT_BOUNDARY_ABS_MULTI_RE.search(scrubbed) is not None
+        or _CJK_LEADIN_ABS_MULTI_RE.search(scrubbed) is not None
     ):
         return True
     for raw_token in _TOKEN_SPLIT_RE.split(scrubbed):
