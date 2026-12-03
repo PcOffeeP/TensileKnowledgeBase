@@ -1,5 +1,6 @@
 """Publish allowlisted ledger summaries, never raw evidence or storage paths."""
 
+import hashlib
 import json
 import os
 import re
@@ -423,17 +424,32 @@ def _read_regular_file_bytes(target: Path) -> bytes:
         os.close(fd)
 
 
+def _lock_target_for_output(out_dir: Path, root: Path | None = None) -> Path:
+    """Return a stable, TMPDIR-independent lock file path never removed by output_dir rollback."""
+    del root
+    resolved = out_dir.resolve()
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:32]
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return Path("/tmp") / f"tkb-report-export-{uid}-{digest}.lock"
+
+
 @contextmanager
-def _output_dir_lock(out_dir: Path):
-    """Serialize concurrent report exports via a kernel flock on the resolved directory inode."""
+def _output_dir_lock(out_dir: Path, root: Path | None = None):
+    """Serialize concurrent report exports via a stable, TMPDIR-independent kernel flock."""
     if fcntl is None:
         raise RuntimeError("cross-process file locking (fcntl) is required for report export")
-    resolved = out_dir.resolve()
+    anchor = _lock_target_for_output(out_dir, root)
     with _EXPORT_LOCKS_GUARD:
-        lock = _EXPORT_THREAD_LOCKS.setdefault(resolved, threading.Lock())
+        lock = _EXPORT_THREAD_LOCKS.setdefault(anchor, threading.Lock())
     with lock:
-        fd = os.open(resolved, os.O_RDONLY)
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(anchor, flags, 0o600)
         try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"report lock target must be a regular file: {anchor.name}")
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
                 yield
@@ -804,14 +820,15 @@ def export_report_pack(
     out = Path(output_dir or root / "docs/results").expanduser()
     if out.exists() and not out.is_dir():
         raise NotADirectoryError("output_dir must be a directory")
-    # Pre-validate target path rules before creating any new output directory.
+    # Pre-validate target path rules before acquiring the cross-process lock.
     _validate_pack_targets(out, root=root, overwrite=overwrite, db_path=db_path)
-    created_dirs = _missing_dir_chain(out)
-    out.mkdir(parents=True, exist_ok=True)
-    succeeded = False
-    try:
-        with _output_dir_lock(out):
-            paths = _validate_pack_targets(out, root=root, overwrite=overwrite, db_path=db_path)
+    with _output_dir_lock(out, root):
+        if out.exists() and not out.is_dir():
+            raise NotADirectoryError("output_dir must be a directory")
+        paths = _validate_pack_targets(out, root=root, overwrite=overwrite, db_path=db_path)
+        created_dirs = _missing_dir_chain(out)
+        succeeded = False
+        try:
             with sqlite_session(Path(db_path), readonly=True) as c:
                 c.execute("BEGIN")
                 payload = _collect(c, index_dir, root)
@@ -825,15 +842,16 @@ def export_report_pack(
                 or _markdown_has_standard_fulltext(markdown)
             ):
                 raise ValueError("report contains private paths or restricted standard fulltext")
+            out.mkdir(parents=True, exist_ok=True)
             _publish_files([(paths[0], data), (paths[1], markdown)], overwrite=overwrite)
             succeeded = True
-    finally:
-        if not succeeded:
-            for directory in created_dirs:
-                try:
-                    directory.rmdir()
-                except OSError:
-                    break
+        finally:
+            if not succeeded:
+                for directory in created_dirs:
+                    try:
+                        directory.rmdir()
+                    except OSError:
+                        break
     return {
         "output_dir": str(out.resolve().relative_to(root))
         if out.resolve().is_relative_to(root)

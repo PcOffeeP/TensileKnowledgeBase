@@ -61,18 +61,23 @@ _QUERIES = {
 
 _PRIVATE_PATH_RE = re.compile(r"/Users/|/home/|[A-Za-z]:[/\\]+Users[/\\]+", re.IGNORECASE)
 _PUBLIC_URL_RE = re.compile(
-    r"(?:https?://[^\s\"'`<>|，；。！？、]+|external://[A-Za-z0-9][A-Za-z0-9._-]{0,63})",
+    r"(?:https?://(?:[^\s\"'`<>|，；。！？、：()（）]|[(（](?!/|[^)）]*[：:])[^)）\s\"'`<>|，；。！？、]*[)）])+|"
+    r"external://[A-Za-z0-9][A-Za-z0-9._-]{0,63})",
     re.IGNORECASE,
 )
 _FILE_URI_RE = re.compile(r"(?<![A-Za-z0-9])file:/", re.IGNORECASE)
 _WINDOWS_ABS_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[/\\]|\\\\[^\s/\\\"'`<>|]+\\")
 _TOKEN_SPLIT_RE = re.compile(r"[\s\"'`<>|,:;，；。！？、=]+")
+_POSIX_SEG = r"[^\s/\"'`<>|,:;，；。！？()（）\[\]{}]+"
+_LEFT_BOUNDARY_ABS_MULTI_RE = re.compile(
+    rf"(?:^|[\s\"'`<>|,:;，；。！？、=（(\[\{{])/(?:{_POSIX_SEG}/)+{_POSIX_SEG}"
+)
 _POSIX_ABS_ROOT_RE = re.compile(
     r"^/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private|data|srv|usr|bin|sbin|lib|proc|sys)(?:/|$)",
     re.IGNORECASE,
 )
-_INLINE_POSIX_ROOT_RE = re.compile(
-    r"(?<![A-Za-z0-9._/-])/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private|data|srv|usr|bin|sbin|lib|proc|sys)/",
+_INLINE_OS_ROOT_RE = re.compile(
+    r"(?<![A-Za-z0-9._/-])/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private|proc|sys)/",
     re.IGNORECASE,
 )
 _FULLTEXT_TRUE_RE = re.compile(r"""["']?fulltext_allowed["']?\s*:\s*(true|1)\b""", re.IGNORECASE)
@@ -95,7 +100,10 @@ def _string_has_local_or_private_path(text: str) -> bool:
     if _PRIVATE_PATH_RE.search(text) is not None or _FILE_URI_RE.search(text) is not None:
         return True
     scrubbed = _PUBLIC_URL_RE.sub(" ", text)
-    if _WINDOWS_ABS_RE.search(scrubbed) is not None:
+    if (
+        _WINDOWS_ABS_RE.search(scrubbed) is not None
+        or _LEFT_BOUNDARY_ABS_MULTI_RE.search(scrubbed) is not None
+    ):
         return True
     for raw_token in _TOKEN_SPLIT_RE.split(scrubbed):
         if not raw_token or "/" not in raw_token:
@@ -105,7 +113,7 @@ def _string_has_local_or_private_path(text: str) -> bool:
             parts = [p for p in token.split("/") if p]
             if len(parts) >= 2 or _POSIX_ABS_ROOT_RE.match(token) is not None:
                 return True
-        elif _INLINE_POSIX_ROOT_RE.search(token) is not None:
+        elif _INLINE_OS_ROOT_RE.search(token) is not None:
             return True
     return False
 

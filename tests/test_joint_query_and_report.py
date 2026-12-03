@@ -303,8 +303,9 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
         (
             "CC-BY-4.0；许可文件在 /mnt/lab-private/LICENSE.pdf",
             "https://doi.org/10.5281/zenodo.16815549，许可文件在/mnt/lab-private/LICENSE.pdf",
+            "许可证：https://example.org/license（本地副本：/mnt/lab-private/LICENSE.pdf）",
+            "许可文件（/backup/实验室/LICENSE.pdf）",
             "许可文件在 /data/实验室/LICENSE.pdf",
-            "许可文件在/data/实验室/LICENSE.pdf",
         )
     ):
         bad_cfg = dump(
@@ -322,11 +323,11 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
         assert bad_ingest.exit_code == 1
         assert "non-portable" in bad_ingest.output
 
-    # Valid public URL (including CJK parentheses) and relative paths with CJK parentheses/dirs
+    # Valid public URL (including CJK parentheses) and relative paths (including /data/ and CJK parens)
     # must pass ingest, export, and audit without false positives.
     good_note = (
-        "CC-BY-4.0；相对路径 实验数据（公开）/曲线/说明.pdf 与 实验数据/实验室/曲线清单.csv，"
-        "公开链接 https://example.org/实验数据（公开）/曲线/说明.pdf"
+        "CC-BY-4.0；相对路径 实验数据（公开）/曲线/说明.pdf、实验数据/data/说明.pdf 与 "
+        "实验数据/实验室/曲线清单.csv，公开链接 https://example.org/实验数据（公开）/曲线/说明.pdf"
     )
     good_cfg = dump(
         tmp_path / "valid_cjk_rel_scalar.yaml",
@@ -343,12 +344,15 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
     assert run_audit(db, results_dir=clean_out).passed
     exported_json = (clean_out / "summary.json").read_text()
     assert "实验数据（公开）/曲线/说明.pdf" in exported_json
+    assert "实验数据/data/说明.pdf" in exported_json
     assert "https://example.org/实验数据（公开）/曲线/说明.pdf" in exported_json
 
-    # Pre-existing DB rows with embedded absolute paths (with or without space, ASCII or Unicode)
-    # must be rejected by both export_report_pack (creating no output dir) and run_audit.
+    # Pre-existing DB rows with embedded absolute paths (URL+comment parens, paren-wrapped custom root,
+    # no-space OS root, or Unicode root) must be rejected by both export_report_pack and run_audit.
     for case_id, bad_text in (
         ("legacy_no_space", "https://doi.org/10.5281/zenodo.16815549，许可文件在/mnt/lab-private/LICENSE.pdf"),
+        ("legacy_url_comment", "许可证：https://example.org/license（本地副本：/mnt/lab-private/LICENSE.pdf）"),
+        ("legacy_paren_custom", "许可文件（/backup/实验室/LICENSE.pdf）"),
         ("legacy_unicode", "许可文件在 /data/实验室/LICENSE.pdf"),
     ):
         case_db = tmp_path / f"{case_id}.db"
@@ -426,12 +430,14 @@ export_report_pack(Path({str(db_a)!r}), out, overwrite=True)
     script_b = f"""
 import fcntl, os
 from pathlib import Path
-from tensile_kb.report import export_report_pack
+from tensile_kb.config import find_project_root
+from tensile_kb.report import _lock_target_for_output, export_report_pack
 
 out = Path({str(out)!r})
 saw = Path({str(b_saw_contention)!r})
 entered = Path({str(b_entered_publish)!r})
-fd = os.open(out.resolve(), os.O_RDONLY)
+anchor = _lock_target_for_output(out, find_project_root())
+fd = os.open(anchor, os.O_CREAT | os.O_RDWR, 0o600)
 try:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -490,10 +496,110 @@ export_report_pack(Path({str(db_b)!r}), out, overwrite=True)
     assert "assertions=0" in md
 
 
+def test_export_first_failure_rollback_does_not_break_waiting_process(indexed, tmp_path):
+    """When A fails and removes a newly created dir inside the stable lock, waiting B still succeeds."""
+    db_good, idx = indexed
+    db_bad = tmp_path / "bad_first.db"
+    db_bad.write_bytes(db_good.read_bytes())
+    with sqlite_session(db_bad) as c:
+        c.execute(
+            "INSERT INTO datasets(dataset_id,name,data_modality,origin,source_uri,license_note) "
+            "VALUES('bad_ds','bad','scalar_table','public_dataset',"
+            "'https://doi.org/10.5281/zenodo.16815549','许可文件（/backup/实验室/LICENSE.pdf）')"
+        )
+
+    out = tmp_path / "brand_new_pack"
+    tmp_a = tmp_path / "first_tmp_a"
+    tmp_b = tmp_path / "first_tmp_b"
+    tmp_a.mkdir()
+    tmp_b.mkdir()
+    a_locked = tmp_path / "a_locked.flag"
+    release_a = tmp_path / "release_first_a.flag"
+    b_blocked = tmp_path / "b_blocked.flag"
+
+    script_a = f"""
+import time
+from pathlib import Path
+import tensile_kb.report as report_mod
+
+a_locked = Path({str(a_locked)!r})
+release_a = Path({str(release_a)!r})
+real_collect = report_mod._collect
+
+def gated_collect(*args, **kwargs):
+    a_locked.write_text("1")
+    deadline = time.monotonic() + 5.0
+    while not release_a.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return real_collect(*args, **kwargs)
+
+report_mod._collect = gated_collect
+try:
+    report_mod.export_report_pack(Path({str(db_bad)!r}), Path({str(out)!r}), index_dir=Path({str(idx)!r}))
+except ValueError:
+    raise SystemExit(7)
+raise SystemExit(1)
+"""
+    script_b = f"""
+import fcntl, os
+from pathlib import Path
+from tensile_kb.config import find_project_root
+from tensile_kb.report import _lock_target_for_output, export_report_pack
+
+out = Path({str(out)!r})
+b_blocked = Path({str(b_blocked)!r})
+anchor = _lock_target_for_output(out, find_project_root())
+fd = os.open(anchor, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        b_blocked.write_text("blocked")
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        b_blocked.write_text("uncontested")
+finally:
+    os.close(fd)
+
+export_report_pack(Path({str(db_good)!r}), out, index_dir=Path({str(idx)!r}))
+"""
+    proc_a = subprocess.Popen([sys.executable, "-c", script_a], env={**os.environ, "TMPDIR": str(tmp_a)})
+    proc_b = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while not a_locked.exists() and time.monotonic() < deadline:
+            assert proc_a.poll() is None, f"process A exited early: {proc_a.returncode}"
+            time.sleep(0.01)
+        assert a_locked.exists()
+
+        proc_b = subprocess.Popen([sys.executable, "-c", script_b], env={**os.environ, "TMPDIR": str(tmp_b)})
+        deadline = time.monotonic() + 5.0
+        while not b_blocked.exists() and time.monotonic() < deadline:
+            assert proc_b.poll() is None, f"process B exited early: {proc_b.returncode}"
+            time.sleep(0.01)
+        assert b_blocked.read_text() == "blocked"
+        assert proc_b.poll() is None
+
+        release_a.write_text("1")
+        assert proc_a.wait(timeout=10.0) == 7
+        assert proc_b.wait(timeout=10.0) == 0
+    finally:
+        release_a.write_text("1")
+        if proc_a.poll() is None:
+            proc_a.kill()
+        if proc_b is not None and proc_b.poll() is None:
+            proc_b.kill()
+
+    assert sorted(p.name for p in out.iterdir()) == ["summary.json", "summary.md"]
+    payload = json.loads((out / "summary.json").read_text())
+    assert payload["kg_summary"]["approved_snapshot_counts"]["assertions"] == 36
+    assert "assertions=36" in (out / "summary.md").read_text()
+
+
 def test_export_overwrite_serializes_read_and_publish_across_revocation(
     indexed, tmp_path, monkeypatch
 ):
-    """A's snapshot read and publish are serialized under the directory lock so stale pre-revocation
+    """A's snapshot read and publish are serialized under the stable lock so stale pre-revocation
     reads can never overwrite B's post-revocation report."""
     import tensile_kb.report as report_mod
 
@@ -503,10 +609,21 @@ def test_export_overwrite_serializes_read_and_publish_across_revocation(
 
     a_read_done = threading.Event()
     release_a = threading.Event()
-    b_started = threading.Event()
+    b_at_lock = threading.Event()
     real_collect = report_mod._collect
+    real_lock = report_mod._output_dir_lock
     call_count = 0
+    lock_attempts = 0
     guard = threading.Lock()
+
+    def gated_lock(*args, **kwargs):
+        nonlocal lock_attempts
+        with guard:
+            lock_attempts += 1
+            attempt = lock_attempts
+        if attempt == 2:
+            b_at_lock.set()
+        return real_lock(*args, **kwargs)
 
     def gated_collect(*args, **kwargs):
         nonlocal call_count
@@ -519,11 +636,8 @@ def test_export_overwrite_serializes_read_and_publish_across_revocation(
             release_a.wait(timeout=5.0)
         return result
 
+    monkeypatch.setattr(report_mod, "_output_dir_lock", gated_lock)
     monkeypatch.setattr(report_mod, "_collect", gated_collect)
-
-    def run_b():
-        b_started.set()
-        export_report_pack(db, out, index_dir=idx, overwrite=True)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         fut_a = pool.submit(export_report_pack, db, out, index_dir=idx, overwrite=True)
@@ -531,9 +645,9 @@ def test_export_overwrite_serializes_read_and_publish_across_revocation(
         # Revoke all assertions in the same SQLite DB after A read, then start B.
         with sqlite_session(db) as c:
             c.execute("UPDATE kg_assertions SET review_status='rejected'")
-        fut_b = pool.submit(run_b)
-        assert b_started.wait(timeout=5.0)
-        # B cannot collect or publish until A finishes and releases the directory lock.
+        fut_b = pool.submit(export_report_pack, db, out, index_dir=idx, overwrite=True)
+        assert b_at_lock.wait(timeout=5.0)
+        # B is waiting at the lock and cannot collect or publish until A releases it.
         with guard:
             assert call_count == 1
         release_a.set()
