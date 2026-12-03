@@ -439,7 +439,12 @@ def _output_dir_lock(out_dir: Path, root: Path | None = None):
     with _EXPORT_LOCKS_GUARD:
         lock = _EXPORT_THREAD_LOCKS.setdefault(anchor, threading.Lock())
     with lock:
-        fd = os.open(anchor, os.O_RDONLY)
+        try:
+            fd = os.open(anchor, os.O_RDONLY)
+        except PermissionError as exc:
+            raise PermissionError(
+                f"report output_dir must be readable for cross-process locking: {anchor.name}"
+            ) from exc
         try:
             st = os.fstat(fd)
             if not stat.S_ISDIR(st.st_mode):

@@ -311,6 +311,7 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
             "许可文件（/备份=实验室/LICENSE.pdf）",
             "许可文件在 /data/实验室/LICENSE.pdf",
             "许可文件在/data/实验室/LICENSE.pdf",
+            "许可证见/data/实验室/LICENSE.pdf",
         )
     ):
         bad_cfg = dump(
@@ -364,6 +365,7 @@ def test_export_rejects_embedded_private_path_in_license_note(graph, tmp_path):
         ("legacy_seg_colon", "许可文件（/备份：实验室/LICENSE.pdf）"),
         ("legacy_seg_eq", "许可文件（/备份=实验室/LICENSE.pdf）"),
         ("legacy_no_space_data", "许可文件在/data/实验室/LICENSE.pdf"),
+        ("legacy_license_see", "许可证见/data/实验室/LICENSE.pdf"),
         ("legacy_unicode", "许可文件在 /data/实验室/LICENSE.pdf"),
     ):
         case_db = tmp_path / f"{case_id}.db"
@@ -408,6 +410,15 @@ def test_export_refuses_to_run_without_cross_process_lock(indexed, tmp_path, mon
         finally:
             restricted_parent.chmod(0o755)
         assert (out / "summary.json").is_file() and (out / "summary.md").is_file()
+
+        write_only_out = tmp_path / "write_only_dir"
+        write_only_out.mkdir()
+        write_only_out.chmod(0o300)
+        try:
+            with pytest.raises(PermissionError, match="readable for cross-process locking"):
+                export_report_pack(db, write_only_out, index_dir=idx)
+        finally:
+            write_only_out.chmod(0o755)
 
     monkeypatch.setattr(report_mod, "fcntl", None)
     with pytest.raises(RuntimeError, match="cross-process file locking"):
