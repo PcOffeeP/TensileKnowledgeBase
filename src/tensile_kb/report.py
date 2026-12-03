@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import stat
 from collections import Counter, defaultdict
 from dataclasses import asdict
 from importlib.metadata import PackageNotFoundError, metadata
@@ -25,16 +26,26 @@ from tensile_kb.kg.store import fetch_approved_kg_snapshot
 from tensile_kb.retrieval.eval import _validate_export_target, safe_eval_summary
 from tensile_kb.retrieval.index import active, corpus, fingerprint, location
 
-_EXTERNAL_URI_RE = re.compile(r"^external://[\w.-]+$")
-_DOI_PATH_RE = re.compile(r"^/10\.\d{4,9}/[^\s?#]+$")
-_ZENODO_RECORD_PATH_RE = re.compile(r"^/records/\d+/?$")
-_SAFE_LOCATOR_RE = re.compile(
-    r"^(?:"
-    r"scope_summary|validity_notes"
-    r"|(?:Table|Fig\.?|Figure|Section|Sec\.?|Clause|Appendix|Page|p\.?|pp\.?)\s+[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+){0,3}"
-    r"|(?:表|图|节|章|条款|附录|第)\s*[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+){0,3}\s*(?:页|节|章|条)?"
-    r")$",
-    re.IGNORECASE,
+_EXTERNAL_URI_RE = re.compile(r"^external://([A-Za-z0-9][A-Za-z0-9._-]{0,63})$")
+_DOI_PREFIX_RE = re.compile(r"^10\.\d{4,9}$")
+_DOI_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._()-]{0,63}$")
+_ZENODO_RECORD_PATH_RE = re.compile(r"^/records/(\d{1,12})/?$")
+_STANDARD_SECTIONS = frozenset({"scope_summary", "validity_notes"})
+_STRUCTURED_NUM = r"(?:[A-Z]\.?)?\d+(?:[.-]\d+){0,3}"
+_LOCATOR_PATTERNS = (
+    (re.compile(rf"^(?:table|表)\s*({_STRUCTURED_NUM})$", re.IGNORECASE), "Table"),
+    (re.compile(rf"^(?:fig\.?|figure|图)\s*({_STRUCTURED_NUM})$", re.IGNORECASE), "Figure"),
+    (re.compile(rf"^(?:section|sec\.?|节|章)\s*({_STRUCTURED_NUM})$", re.IGNORECASE), "Section"),
+    (re.compile(rf"^(?:clause|条款)\s*({_STRUCTURED_NUM})$", re.IGNORECASE), "Clause"),
+    (
+        re.compile(rf"^(?:appendix|附录)\s*([A-Z]|{_STRUCTURED_NUM})$", re.IGNORECASE),
+        "Appendix",
+    ),
+    (
+        re.compile(r"^(?:page|p\.?|pp\.?)\s*(\d+(?:-\d+)?)$", re.IGNORECASE),
+        "Page",
+    ),
+    (re.compile(r"^第\s*(\d+(?:-\d+)?)\s*页$"), "Page"),
 )
 
 _TABLES = [
@@ -145,6 +156,17 @@ def _kg(c):
     snap = fetch_approved_kg_snapshot(c)
     names = {e["entity_id"]: e["canonical_name"] for e in snap["entities"]}
     sources = {s["source_id"]: s for s in snap["sources"]}
+    chunk_ids = sorted(
+        {cid for a in snap["assertions"] for cid in a.get("evidence_chunk_ids", ())}
+    )
+    chunk_sections: dict[str, str | None] = {}
+    if chunk_ids:
+        placeholders = ",".join("?" for _ in chunk_ids)
+        for cid, section_path in c.execute(
+            f"SELECT chunk_id, section_path FROM retrieval_chunks WHERE chunk_id IN ({placeholders})",
+            chunk_ids,
+        ):
+            chunk_sections[cid] = section_path
     cases = []
     for a in snap["assertions"]:
         case = {
@@ -160,7 +182,16 @@ def _kg(c):
                 "review_status",
             )
         }
-        case["evidence_locator"] = _safe_evidence_locator(a.get("evidence_locator"))
+        bound_sections = [
+            chunk_sections[cid]
+            for cid in a.get("evidence_chunk_ids", ())
+            if chunk_sections.get(cid)
+        ]
+        case["evidence_locator"] = _safe_evidence_locator(
+            a.get("evidence_locator"),
+            assertion_kind=a["assertion_kind"],
+            bound_sections=bound_sections,
+        )
         source = sources.get(a["source_id"], {})
         cases.append(
             dict(
@@ -291,7 +322,7 @@ def _local_path(value):
 
 
 def _public_source_uri(uri: str | None) -> str | None:
-    """Publish only validated public source identifiers; strip raw download URLs or credentials."""
+    """Reconstruct only strictly validated public source identifiers; never echo raw URLs."""
     if uri is None:
         return None
     stripped = uri.strip()
@@ -299,54 +330,106 @@ def _public_source_uri(uri: str | None) -> str | None:
         return None
     if _has_private_path(stripped) or _local_path(stripped):
         raise ValueError("dataset source_uri contains a private or local path")
-    if _EXTERNAL_URI_RE.fullmatch(stripped):
-        return stripped
+    if ext := _EXTERNAL_URI_RE.fullmatch(stripped):
+        return f"external://{ext.group(1)}"
     parsed = urlsplit(stripped)
     if (
-        parsed.scheme == "https"
-        and not parsed.username
-        and not parsed.password
-        and not parsed.query
-        and not parsed.fragment
+        parsed.scheme != "https"
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
     ):
-        host = (parsed.hostname or "").lower()
-        if host == "doi.org" and _DOI_PATH_RE.fullmatch(parsed.path):
-            return stripped
-        if host == "zenodo.org" and _ZENODO_RECORD_PATH_RE.fullmatch(parsed.path):
-            return stripped
+        return None
+    netloc = parsed.netloc.lower()
+    if netloc == "doi.org":
+        parts = parsed.path.lstrip("/").split("/")
+        if len(parts) < 2 or len(parts) > 4:
+            return None
+        prefix, suffix_parts = parts[0], parts[1:]
+        if not _DOI_PREFIX_RE.fullmatch(prefix):
+            return None
+        if any(
+            not _DOI_SEGMENT_RE.fullmatch(seg) or ".." in seg for seg in suffix_parts
+        ):
+            return None
+        return f"https://doi.org/{prefix}/{'/'.join(suffix_parts)}"
+    if netloc == "zenodo.org" and (rec := _ZENODO_RECORD_PATH_RE.fullmatch(parsed.path)):
+        return f"https://zenodo.org/records/{rec.group(1)}"
     return None
 
 
-def _safe_evidence_locator(locator: str | None) -> str | None:
-    """Publish only structured short locators (section enum, table/fig/clause/page), never free text."""
+def _safe_evidence_locator(
+    locator: str | None,
+    *,
+    assertion_kind: str | None = None,
+    bound_sections: list[str] | None = None,
+) -> str | None:
+    """Validate and reconstruct structured locators by assertion kind; drop free text."""
+    if assertion_kind == "standard_rule":
+        valid_bound = {s for s in (bound_sections or ()) if s in _STANDARD_SECTIONS}
+        if len(valid_bound) == 1:
+            return next(iter(valid_bound))
+        if locator is not None and locator.strip() in _STANDARD_SECTIONS:
+            return locator.strip()
+        return None
     if locator is None:
         return None
     stripped = locator.strip()
     if not stripped or "\n" in stripped or "\r" in stripped or len(stripped) > 40:
         return None
-    if _SAFE_LOCATOR_RE.fullmatch(stripped):
+    if stripped in _STANDARD_SECTIONS:
         return stripped
+    for pattern, kind in _LOCATOR_PATTERNS:
+        if match := pattern.fullmatch(stripped):
+            ident = match.group(1).upper()
+            if kind == "Page":
+                return f"pp. {ident}" if "-" in ident else f"p. {ident}"
+            return f"{kind} {ident}"
     return None
 
 
+def _read_regular_file_bytes(target: Path) -> bytes:
+    """Read an existing target non-blockingly and refuse non-regular files (e.g. FIFO)."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(target, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"report target must be a regular file: {target.name}")
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def _publish_files(pairs: list[tuple[Path, str]], *, overwrite: bool) -> None:
-    """Stage all report artifacts before publishing, restoring prior files if overwrite fails midway."""
+    """Stage all report artifacts before publishing, preserving backups if rollback fails."""
     staged: list[tuple[Path, Path]] = []
     backups: list[tuple[Path, Path | None]] = []
     published: list[Path] = []
+    preserved_backups: set[Path] = set()
     try:
         for target, text in pairs:
             with NamedTemporaryFile("w", dir=target.parent, encoding="utf-8", delete=False) as stream:
-                tmp = Path(stream.name)
+                staged.append((target, Path(stream.name)))
                 stream.write(text)
-            staged.append((target, tmp))
         if overwrite:
             for target, _ in staged:
-                if target.exists():
+                if target.exists() or target.is_symlink():
+                    st = os.lstat(target)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise PermissionError(
+                            f"report target must be a regular file: {target.name}"
+                        )
+                    raw = _read_regular_file_bytes(target)
                     with NamedTemporaryFile("wb", dir=target.parent, delete=False) as bak_stream:
-                        bak = Path(bak_stream.name)
-                        bak_stream.write(target.read_bytes())
-                    backups.append((target, bak))
+                        backups.append((target, Path(bak_stream.name)))
+                        bak_stream.write(raw)
                 else:
                     backups.append((target, None))
         for target, tmp in staged:
@@ -355,23 +438,40 @@ def _publish_files(pairs: list[tuple[Path, str]], *, overwrite: bool) -> None:
             else:
                 os.link(tmp, target)
             published.append(target)
-    except BaseException:
+    except BaseException as exc:
+        restore_failures: list[str] = []
         if overwrite:
             for target, bak in reversed(backups):
                 if target in published:
                     if bak is not None and bak.exists():
-                        os.replace(bak, target)
+                        try:
+                            os.replace(bak, target)
+                        except OSError as restore_exc:
+                            preserved_backups.add(bak)
+                            restore_failures.append(
+                                f"{target.name} backup preserved at {bak.name} ({restore_exc})"
+                            )
                     else:
-                        target.unlink(missing_ok=True)
+                        try:
+                            target.unlink(missing_ok=True)
+                        except OSError as unlink_exc:
+                            restore_failures.append(
+                                f"failed to remove partial {target.name} ({unlink_exc})"
+                            )
         else:
             for target in reversed(published):
                 target.unlink(missing_ok=True)
+        if restore_failures:
+            raise RuntimeError(
+                "report overwrite failed and rollback could not restore prior files: "
+                + "; ".join(restore_failures)
+            ) from exc
         raise
     finally:
         for _, tmp in staged:
             tmp.unlink(missing_ok=True)
         for _, bak in backups:
-            if bak is not None:
+            if bak is not None and bak not in preserved_backups:
                 bak.unlink(missing_ok=True)
 
 

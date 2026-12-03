@@ -209,11 +209,143 @@ def test_export_overwrite_midway_failure_restores_prior_files(indexed, tmp_path,
     assert sorted(p.name for p in out.iterdir()) == ["summary.json", "summary.md"]
 
 
-def test_export_sanitizes_signed_source_uri_and_free_text_locator(graph, tmp_path):
+def test_export_overwrite_restore_failure_preserves_backup(indexed, tmp_path, monkeypatch):
+    db, idx = indexed
+    out = tmp_path / "pack_restore_fail"
+    export_report_pack(db, out, index_dir=idx)
+    first = out / "summary.json"
+    second = out / "summary.md"
+    old_json = first.read_bytes()
+    old_md = second.read_bytes()
+
+    with sqlite_session(db) as c:
+        c.execute("UPDATE kg_assertions SET review_status='rejected'")
+
+    real_replace = os.replace
+    calls = 0
+
+    def fail_after_first(src, dst):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_replace(src, dst)
+        raise OSError("persistent rename error")
+
+    monkeypatch.setattr(os, "replace", fail_after_first)
+    with pytest.raises(RuntimeError, match="backup preserved at"):
+        export_report_pack(db, out, index_dir=idx, overwrite=True)
+
+    assert second.read_bytes() == old_md
+    extra_files = [p for p in out.iterdir() if p.name not in {"summary.json", "summary.md"}]
+    assert len(extra_files) == 1
+    assert extra_files[0].read_bytes() == old_json
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX mkfifo required")
+def test_export_overwrite_rejects_fifo_without_blocking(indexed, tmp_path):
+    db, idx = indexed
+    out = tmp_path / "pack_fifo"
+    out.mkdir()
+    fifo = out / "summary.json"
+    second = out / "summary.md"
+    os.mkfifo(fifo)
+    second.write_text("prior markdown")
+
+    with pytest.raises(PermissionError, match="regular file"):
+        export_report_pack(db, out, index_dir=idx, overwrite=True)
+
+    assert second.read_text() == "prior markdown"
+    assert sorted(p.name for p in out.iterdir()) == ["summary.json", "summary.md"]
+
+
+def test_export_stage_write_failure_cleans_temp_files(indexed, tmp_path, monkeypatch):
+    import tensile_kb.report as report_mod
+
+    db, idx = indexed
+    out = tmp_path / "pack_disk_full"
+    real_ntf = report_mod.NamedTemporaryFile
+
+    class _FailingStream:
+        def __init__(self, inner):
+            self._inner = inner
+            self.name = inner.name
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self._inner.close()
+            return False
+
+        def write(self, data):
+            raise OSError("No space left on device")
+
+    monkeypatch.setattr(
+        report_mod, "NamedTemporaryFile", lambda *a, **kw: _FailingStream(real_ntf(*a, **kw))
+    )
+    with pytest.raises(OSError, match="No space left on device"):
+        export_report_pack(db, out, index_dir=idx)
+    assert list(out.iterdir()) == []
+
+
+def test_export_sanitizes_signed_source_uri_and_free_text_locator(graph, tmp_path, monkeypatch):
     db, doc, save = graph
     secret_sig = "SECRET_TOKEN_XYZ_98765"
+    encoded_sig = "ENCODED_SECRET_777"
     pasted_fulltext = "PASTE_STANDARD_FULLTEXT_PARAGRAPH_DO_NOT_LEAK"
+    prefixed_free_text = "Section Confidential-Formula"
     doc["assertions"][0]["evidence_locator"] = pasted_fulltext
+    doc["assertions"][1]["evidence_locator"] = prefixed_free_text
+
+    papers = tmp_path / "papers_loc"
+    papers.mkdir()
+    pdf = papers / "loc.pdf"
+    pdf.write_bytes(b"locator fixture")
+    monkeypatch.setattr(
+        "tensile_kb.knowledge.chunking.extract_pdf_pages_pymupdf",
+        lambda data: [
+            ParsedPage(2, [ParsedTable("Table 1", [["Material", "UTS (MPa)"], ["PEEK", "95"]])])
+        ],
+    )
+    entry = {
+        "source_id": "paper_loc",
+        "title": "OA locator fixture",
+        "doi": "10.1234/peek-loc",
+        "year": 2024,
+        "review_status": "human_approved",
+        "reviewed_at": "2025-01-01",
+        "reviewer": "fixture",
+        "license_note": "CC BY",
+        "fulltext_allowed": True,
+        "local_rel_path": pdf.name,
+    }
+    ingest_papers(db, dump(tmp_path / "oa_loc.yaml", {"papers": [entry]}), papers_dir=papers)
+    with sqlite_session(db, readonly=True) as c:
+        table_cid = c.execute(
+            "SELECT chunk_id FROM retrieval_chunks WHERE source_id='paper_loc' AND origin_type='parsed_table'"
+        ).fetchone()[0]
+
+    oa_bad_loc = dict(
+        doc["assertions"][2],
+        assertion_id="oa_bad_locator",
+        assertion_kind="literature_claim",
+        source_id="paper_loc",
+        source_kind="oa_paper",
+        evidence_quote="PEEK | 95",
+        evidence_locator=prefixed_free_text,
+        qualifiers={"chunk_id": table_cid},
+    )
+    oa_good_loc = dict(
+        doc["assertions"][3],
+        assertion_id="oa_good_locator",
+        assertion_kind="literature_claim",
+        source_id="paper_loc",
+        source_kind="oa_paper",
+        evidence_quote="PEEK | 95",
+        evidence_locator="Table 1",
+        qualifiers={"chunk_id": table_cid},
+    )
+    doc["assertions"].extend([oa_bad_loc, oa_good_loc])
     save()
 
     signed_cfg = dump(
@@ -222,6 +354,14 @@ def test_export_sanitizes_signed_source_uri_and_free_text_locator(graph, tmp_pat
             yaml.safe_load(SCALAR.read_text()),
             dataset_id="signed_scalar_ds",
             source_uri=f"https://downloads.example.com/archive.csv?sig={secret_sig}&expires=9999",
+        ),
+    )
+    encoded_doi_cfg = dump(
+        tmp_path / "encoded_doi_scalar.yaml",
+        dict(
+            yaml.safe_load(SCALAR.read_text()),
+            dataset_id="encoded_doi_ds",
+            source_uri=f"https://doi.org/10.5281/zenodo.16815549%3Ftoken%3D{encoded_sig}",
         ),
     )
     doi_cfg = dump(
@@ -235,24 +375,28 @@ def test_export_sanitizes_signed_source_uri_and_free_text_locator(graph, tmp_pat
     scalar = tmp_path / "scalar.csv"
     scalar.write_text("temperature,strength\n350,95\n")
     cli("ingest", "scalar", "--config", signed_cfg, "--file", scalar, "--db", db)
+    cli("ingest", "scalar", "--config", encoded_doi_cfg, "--file", scalar, "--db", db)
     cli("ingest", "scalar", "--config", doi_cfg, "--file", scalar, "--db", db)
 
     out = tmp_path / "sanitized_pack"
     export_report_pack(db, out)
     json_text = (out / "summary.json").read_text()
     md_text = (out / "summary.md").read_text()
-    assert secret_sig not in json_text and secret_sig not in md_text
-    assert "downloads.example.com" not in json_text and "downloads.example.com" not in md_text
-    assert pasted_fulltext not in json_text and pasted_fulltext not in md_text
+    for forbidden in (secret_sig, encoded_sig, "downloads.example.com", pasted_fulltext, "Confidential-Formula"):
+        assert forbidden not in json_text and forbidden not in md_text
 
     payload = json.loads(json_text)
     ds_uris = {d["dataset_id"]: d["source_uri"] for d in payload["datasets"]}
     assert ds_uris["signed_scalar_ds"] is None
+    assert ds_uris["encoded_doi_ds"] is None
     assert ds_uris["doi_scalar_ds"] == "https://doi.org/10.5281/zenodo.16815549"
 
     locators = {c["assertion_id"]: c["evidence_locator"] for c in payload["kg_summary"]["approved_cases"]}
-    assert locators[doc["assertions"][0]["assertion_id"]] is None
-    assert locators[doc["assertions"][1]["assertion_id"]] in {"scope_summary", "validity_notes"}
+    # Standard assertions resolve to their bound summary section enum (or None), never free text.
+    assert locators[doc["assertions"][0]["assertion_id"]] in {"scope_summary", "validity_notes", None}
+    assert locators[doc["assertions"][1]["assertion_id"]] in {"scope_summary", "validity_notes", None}
+    assert locators["oa_bad_locator"] is None
+    assert locators["oa_good_locator"] == "Table 1"
     assert run_audit(db, results_dir=out).passed
 
 
