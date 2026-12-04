@@ -65,7 +65,7 @@ def _estimate_offset_yield_02(pre_peak_rows, slope, intercept, min_strain):
     return None
 
 
-def extract_curve_features(rows, cfg):
+def extract_curve_features(rows, cfg, *, source_file_rel: str | None = None):
     import numpy as np
 
     params = cfg.extraction.model_dump(mode="json")
@@ -145,18 +145,22 @@ def extract_curve_features(rows, cfg):
     features.update(peak_stress_mpa=stress_signal[peak], strain_at_peak=rows[peak].get("strain"))
 
     # 规则 3：仅限 engineering 应力口径计算能量积分；材料静力韧度 static_toughness_mj_m3 仅在
-    # 纯标距应变通道（dic_2d/extensometer）且具备独立断裂确认（fracture_confirmed=True）与非卸载失载点时
-    # 在断裂边界截断写入；其余情况仅保留明确标注的区间/表观能量 recorded_interval_energy_mj_m3。
+    # 纯标距应变通道（dic_2d/extensometer）、逐试样独立断裂确认（source_file_rel 命中
+    # fracture_confirmed_files）且存在非卸载失载点时在断裂边界截断写入；
+    # 其余情况仅保留明确标注的区间/表观能量 recorded_interval_energy_mj_m3。
     if cfg.stress_convention == "engineering" and has_strain:
         paired_strain = [r["strain"] for r in rows if "strain" in r and "stress_mpa" in r]
         paired_stress = [r["stress_mpa"] for r in rows if "strain" in r and "stress_mpa" in r]
         if len(paired_strain) >= 2:
             is_pure_gauge = str(cfg.strain_method) in GAUGE_STRAIN_METHODS
-            fracture_confirmed = bool(getattr(cfg.extraction, "fracture_confirmed", False))
+            confirmed_files = set(getattr(cfg.extraction, "fracture_confirmed_files", ()) or ())
+            specimen_fracture_confirmed = (
+                source_file_rel is not None and source_file_rel in confirmed_files
+            )
             toughness = compute_engineering_static_toughness(
                 paired_strain,
                 paired_stress,
-                fracture_confirmed=fracture_confirmed and is_pure_gauge,
+                fracture_confirmed=specimen_fracture_confirmed and is_pure_gauge,
             )
             params.update(
                 static_toughness_method=toughness.method,
@@ -165,7 +169,8 @@ def extract_curve_features(rows, cfg):
                 static_toughness_peak_stress_clamped_mpa=toughness.peak_stress_clamped_mpa,
                 static_toughness_backstep_points_skipped=toughness.skipped_backstep_points,
                 static_toughness_fracture_drop_observed=toughness.fracture_drop_observed,
-                energy_integral_is_apparent_crosshead=not is_pure_gauge,
+                specimen_fracture_confirmed=specimen_fracture_confirmed,
+                energy_integral_is_apparent_non_gauge=not is_pure_gauge,
             )
             if toughness.recorded_interval_energy_mj_m3 is not None:
                 params.update(

@@ -847,14 +847,12 @@ def validate_curve_feature_params_toughness(
 ) -> list[str]:
     """规则 3：校验已落盘或待入库 `feature_params` 中的工程静力韧度/区间积分字段合法性.
 
-    - 非 `engineering` 口径（`true` / `load_only` / `unknown`）直接放行，绝不误套工程上界；
+    - 无论何种应力口径，只要声明 `static_toughness_mj_m3`，必须满足纯标距应变（`dic_2d`/`extensometer`），
+      且不可显式为 `null` 或与未确认断裂标记冲突；
+    - 工程数学上界仅适用于 `engineering` 口径（`true` / `load_only` / `unknown` 绝不误套工程上界）；
     - 未包含 `static_toughness_mj_m3` 与 `recorded_interval_energy_mj_m3`（历史记录）不误报；
-    - 任一能量键显式为 `None` 视为非法值拦截；
-    - `static_toughness_mj_m3` 仅允许在纯标距应变（`dic_2d` / `extensometer`）下声明；
     - 当曲线记录本身具有 `peak_stress_mpa` 时以曲线列为准，并核对 JSON 内冗余峰值不得冲突。
     """
-    if str(stress_convention) != StressConvention.ENGINEERING:
-        return []
     has_ut = "static_toughness_mj_m3" in feature_params
     has_interval = "recorded_interval_energy_mj_m3" in feature_params
     if not (has_ut or has_interval):
@@ -862,8 +860,6 @@ def validate_curve_feature_params_toughness(
 
     if has_ut and feature_params["static_toughness_mj_m3"] is None:
         return ["规则 3：static_toughness_mj_m3 不可显式为空值 (null)"]
-    if has_interval and feature_params["recorded_interval_energy_mj_m3"] is None:
-        return ["规则 3：recorded_interval_energy_mj_m3 不可显式为空值 (null)"]
     if has_ut and strain_method is not None and str(strain_method) not in GAUGE_STRAIN_METHODS:
         return [
             (
@@ -871,6 +867,20 @@ def validate_curve_feature_params_toughness(
                 "static_toughness_mj_m3，仅允许保留表观/区间能量"
             )
         ]
+    if has_ut:
+        for flag_key in ("specimen_fracture_confirmed", "fracture_confirmed"):
+            if flag_key in feature_params and feature_params[flag_key] is not True:
+                return [
+                    (
+                        f"规则 3：{flag_key}={feature_params[flag_key]!r} 表示未确认断裂，"
+                        "禁止落盘材料静力韧度 static_toughness_mj_m3"
+                    )
+                ]
+
+    if str(stress_convention) != StressConvention.ENGINEERING:
+        return []
+    if has_interval and feature_params["recorded_interval_energy_mj_m3"] is None:
+        return ["规则 3：recorded_interval_energy_mj_m3 不可显式为空值 (null)"]
 
     if peak_stress_mpa is None:
         return ["规则 3：声明工程能量/静力韧度字段时曲线列 peak_stress_mpa 不可为空"]

@@ -82,7 +82,7 @@ class CurveExtractionConfig(ContractBase):
     min_linear_r2: float = Field(default=0.98, ge=0, le=1)
     load_drop_min_ratio: float = Field(default=0.05, gt=0, le=1)
     pre_peak_slip_drop_ratio: float = Field(default=0.15, gt=0, le=1)
-    fracture_confirmed: bool = False
+    fracture_confirmed_files: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def interval(self):
