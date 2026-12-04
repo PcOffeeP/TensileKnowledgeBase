@@ -29,6 +29,10 @@ from tensile_kb.domain.enums import (
     ValidityEntryKind,
     VisualObservationValue,
 )
+from tensile_kb.domain.mechanics import (
+    validate_curve_feature_params_toughness,
+    validate_scalar_metrics,
+)
 
 SHA256_HEX_PATTERN = r"^[0-9a-f]{64}$"
 _HEX64_RE = re.compile(SHA256_HEX_PATTERN)
@@ -282,6 +286,13 @@ class CurveRecordContract(ContractBase):
             raise ValueError("linear_slope_mpa requires fit context and normalized channels")
         if self.max_drop_ratio is not None and not self.load_drop_count:
             raise ValueError("max_drop_ratio requires positive load_drop_count")
+        toughness_errors = validate_curve_feature_params_toughness(
+            self.stress_convention,
+            self.feature_params,
+            peak_stress_mpa=self.peak_stress_mpa,
+        )
+        if toughness_errors:
+            raise ValueError("; ".join(toughness_errors))
         return self
 
 
@@ -306,6 +317,11 @@ class ScalarBenchmarkContract(ContractBase):
             raise ValueError("ScalarBenchmarkContract 仅允许 data_modality=scalar_table")
         if self.source_doi:
             self.source_doi = self.source_doi.lower()
+        physics = validate_scalar_metrics(
+            self.reported_metrics, material_class=self.material_class
+        )
+        if physics.errors:
+            raise ValueError("; ".join(err.message for err in physics.errors))
         return self
 
 

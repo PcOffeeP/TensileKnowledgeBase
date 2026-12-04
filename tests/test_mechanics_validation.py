@@ -1,0 +1,694 @@
+"""单调拉伸 5 项物理语义校验规则的正反例、物理边界例外、曲线入库与审计回归测试."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import pytest
+import yaml
+from pydantic import ValidationError
+from typer.testing import CliRunner
+
+from tensile_kb.audit import run_audit
+from tensile_kb.cli import app
+from tensile_kb.db.connection import init_database, sqlite_session
+from tensile_kb.domain.enums import CurveAutoFlagCode, StrainMethod, StressConvention
+from tensile_kb.domain.mechanics import (
+    STATIC_TOUGHNESS_METHOD,
+    compute_engineering_static_toughness,
+    convert_engineering_to_true_pre_necking,
+    evaluate_yield_to_modulus,
+    validate_engineering_static_toughness,
+    validate_scalar_metrics,
+)
+from tensile_kb.domain.models import CurveRecordContract, ScalarBenchmarkContract
+
+TEMPLATES = Path(__file__).resolve().parents[1] / "config/datasets"
+PEEK_CFG = TEMPLATES / "zenodo_15462543_peek_iso527.example.yaml"
+METAL_CFG = TEMPLATES / "rule_framework_metal_gbt228_1.yaml"
+CERAMIC_CFG = TEMPLATES / "rule_framework_ceramic_astm_c1273.yaml"
+
+
+def _make_scalar(reported_metrics: dict, *, material_class: str = "金属") -> ScalarBenchmarkContract:
+    return ScalarBenchmarkContract(
+        benchmark_id="sb_test",
+        dataset_id="ds_test",
+        batch_id="b_test",
+        source_row_id="row_1",
+        material_class=material_class,
+        raw_row=dict(reported_metrics),
+        process_params={"temperature_c": 23.0},
+        reported_metrics=reported_metrics,
+    )
+
+
+def _make_curve_base(**overrides) -> dict:
+    base = {
+        "curve_id": "curve::r1",
+        "record_id": "r1",
+        "source_file_rel": "sample.csv",
+        "file_sha256": "a" * 64,
+        "point_count": 20,
+        "stress_convention": StressConvention.ENGINEERING,
+        "strain_method": StrainMethod.EXTENSOMETER,
+        "peak_stress_mpa": 100.0,
+        "strain_at_peak": 0.05,
+        "extractor_version": "curve_extract_v2",
+    }
+    base.update(overrides)
+    return base
+
+
+# ---------------------------------------------------------------------------
+# 规则 1：强度序关系（工程口径）
+# ---------------------------------------------------------------------------
+
+
+def test_rule1_strength_order_positive_negative_and_exceptions() -> None:
+    # 金属 R_p0.2 <= R_m 通过（含浮点舍入容差 1e-9）
+    _make_scalar({"rp02_mpa": 350.0, "rm_mpa": 520.0}, material_class="金属")
+    _make_scalar({"rp02_mpa": 400.0 + 5e-10, "rm_mpa": 400.0}, material_class="金属")
+    # 单位换算一致（GPa vs MPa）通过
+    _make_scalar({"rp02_gpa": 0.35, "tensile_strength_mpa": 520.0}, material_class="金属")
+
+    # 金属 R_p0.2 > R_m 拦截
+    with pytest.raises(ValidationError, match="规则 1"):
+        _make_scalar({"rp02_mpa": 550.0, "rm_mpa": 520.0}, material_class="金属")
+
+    # 上下屈服强度 R_eL <= R_eH 通过，R_eL > R_eH 拦截
+    _make_scalar({"rel_mpa": 310.0, "reh_mpa": 340.0, "rm_mpa": 450.0}, material_class="金属")
+    with pytest.raises(ValidationError, match="R_eL"):
+        _make_scalar({"rel_mpa": 360.0, "reh_mpa": 340.0, "rm_mpa": 450.0}, material_class="金属")
+
+    # 脆性复材 / 陶瓷无屈服强度（缺失或 None）完全合法
+    _make_scalar({"tensile_strength_mpa": 650.0}, material_class="复材")
+    _make_scalar({"yield_strength_mpa": None, "tensile_strength_mpa": 380.0}, material_class="陶瓷")
+
+    # 高分子冷拉/颈缩后 sigma_b < sigma_y 不得误拦
+    _make_scalar(
+        {"sigma_y_mpa": 95.0, "stress_at_break_mpa": 58.0},
+        material_class="高分子",
+    )
+    _make_scalar(
+        {"yield_strength_mpa": 95.0, "tensile_strength_mpa": 98.0, "stress_at_break_mpa": 55.0},
+        material_class="高分子",
+    )
+
+    # 极少数金属强上屈服峰 R_eH > R_m：不作硬拦截，仅发软提示
+    _make_scalar({"rel_mpa": 350.0, "reh_mpa": 420.0, "rm_mpa": 400.0}, material_class="金属")
+    rep = validate_scalar_metrics(
+        {"rel_mpa": 350.0, "reh_mpa": 420.0, "rm_mpa": 400.0}, material_class="金属"
+    )
+    assert rep.ok
+    assert [w.code for w in rep.warnings] == ["upper_yield_exceeds_tensile_strength"]
+
+
+# ---------------------------------------------------------------------------
+# 规则 2：塑性指标几何界与同口径序关系
+# ---------------------------------------------------------------------------
+
+
+def test_rule2_plasticity_bounds_and_same_convention_ordering() -> None:
+    # 正例：0 <= Z < 1、0 <= A_g <= A、0 <= A_gt <= A_t、A > 0
+    _make_scalar(
+        {
+            "reduction_of_area_ratio": 0.0,
+            "ag_pct": 0.0,
+            "elongation_after_fracture_pct": 12.0,
+            "agt_pct": 13.0,
+            "at_pct": 15.0,
+        },
+        material_class="金属",
+    )
+    _make_scalar(
+        {
+            "reduction_of_area_pct": 62.5,
+            "ag_ratio": 0.10,
+            "a_pct": 18.0,  # 跨单位但均有显式后缀，统一换算后 0.10 <= 0.18
+        },
+        material_class="金属",
+    )
+
+    # 物理边界例外：A_gt > A（高强低韧弹性回弹大于颈缩塑性伸长）严禁误拦
+    _make_scalar(
+        {
+            "tensile_strength_mpa": 1400.0,
+            "agt_pct": 4.2,
+            "elongation_after_fracture_pct": 3.5,
+        },
+        material_class="金属",
+    )
+
+    # 反例：Z = 1.0 / Z = 100% / Z < 0 拦截
+    for bad_z in (
+        {"reduction_of_area_ratio": 1.0},
+        {"reduction_of_area_pct": 100.0},
+        {"reduction_of_area_ratio": -0.01},
+        {"z_pct": -5.0},
+    ):
+        with pytest.raises(ValidationError, match="断面收缩率"):
+            _make_scalar(bad_z, material_class="金属")
+
+    # 反例：塑对塑 A_g > A 拦截（含跨单位但同塑口径）
+    with pytest.raises(ValidationError, match="A_g <= A"):
+        _make_scalar({"ag_pct": 15.0, "elongation_after_fracture_pct": 12.0}, material_class="金属")
+    with pytest.raises(ValidationError, match="A_g <= A"):
+        _make_scalar({"ag_ratio": 0.20, "a_pct": 15.0}, material_class="金属")
+
+    # 反例：总对总 A_gt > A_t 拦截
+    with pytest.raises(ValidationError, match="A_gt <= A_t"):
+        _make_scalar({"agt_pct": 16.0, "at_pct": 14.0}, material_class="金属")
+
+    # 反例：非负底线违背（A <= 0、A_g < 0、A_gt < 0、A_t < 0）
+    for bad_metric in (
+        {"elongation_after_fracture_pct": 0.0},
+        {"a_ratio": -0.05},
+        {"ag_pct": -0.1},
+        {"agt_ratio": -0.01},
+        {"at_pct": -1.0},
+    ):
+        with pytest.raises(ValidationError, match="规则 2"):
+            _make_scalar(bad_metric, material_class="金属")
+
+    # 无单位后缀的未知键保守跳过，不猜测单位
+    rep = validate_scalar_metrics({"ag": 50, "a": 10, "z": 150, "custom_score": -999})
+    assert rep.ok and not rep.warnings and rep.parsed_metrics == {}
+
+
+# ---------------------------------------------------------------------------
+# 规则 3：工程曲线静力韧度 U_T 数学边界
+# ---------------------------------------------------------------------------
+
+
+def test_rule3_static_toughness_computation_ringing_and_contract_bounds() -> None:
+    # 含断后负向传感器振铃与微小回跳点的工程曲线：钳零后仍严格满足数学界
+    strains = [0.0, 0.01, 0.02, 0.0195, 0.03, 0.035, 0.04]
+    stresses = [0.0, 50.0, 100.0, 95.0, 80.0, -3.0, -8.0]
+    res = compute_engineering_static_toughness(strains, stresses)
+    assert res.method == STATIC_TOUGHNESS_METHOD
+    assert res.peak_stress_clamped_mpa == pytest.approx(100.0)
+    assert res.strain_span == pytest.approx(0.04)
+    assert res.skipped_backstep_points == 1
+    assert res.toughness_mj_m3 is not None
+    # 0->0.01: 0.25; 0.01->0.02: 0.75; skip 0.0195; 0.02->0.03: 0.90; 0.03->0.035: 0.20; 0.035->0.04: 0
+    assert res.toughness_mj_m3 == pytest.approx(2.10)
+    assert 0.0 < res.toughness_mj_m3 <= res.upper_bound_mj_m3 * (1.0 + 1e-6)
+
+    # 异常越界：U_T <= 0 或 U_T > R_m * delta_eps * (1 + 1e-6) 被明确捕获
+    with pytest.raises(ValueError, match="规则 3"):
+        validate_engineering_static_toughness(0.0, 100.0, 0.04)
+    with pytest.raises(ValueError, match="规则 3"):
+        validate_engineering_static_toughness(-0.5, 100.0, 0.04)
+    with pytest.raises(ValueError, match="规则 3"):
+        validate_engineering_static_toughness(4.01, 100.0, 0.04)
+
+    # 反向卸载曲线导致 U_T == 0 被拦截
+    with pytest.raises(ValueError, match="规则 3"):
+        compute_engineering_static_toughness([0.05, 0.04, 0.02], [10.0, 60.0, 100.0])
+
+    # CurveRecordContract：engineering 口径拦截异常 U_T，允许正常 U_T 与缺省历史记录
+    CurveRecordContract(
+        **_make_curve_base(
+            feature_params={
+                "static_toughness_mj_m3": 2.10,
+                "static_toughness_strain_span": 0.04,
+                "static_toughness_peak_stress_clamped_mpa": 100.0,
+                "static_toughness_upper_bound_mj_m3": 4.0,
+            }
+        )
+    )
+    CurveRecordContract(**_make_curve_base(feature_params={}))
+
+    with pytest.raises(ValidationError, match="规则 3"):
+        CurveRecordContract(
+            **_make_curve_base(
+                feature_params={
+                    "static_toughness_mj_m3": 5.5,
+                    "static_toughness_strain_span": 0.04,
+                    "static_toughness_peak_stress_clamped_mpa": 100.0,
+                }
+            )
+        )
+
+    # true 与 load_only 口径绝不误套工程上界
+    CurveRecordContract(
+        **_make_curve_base(
+            stress_convention=StressConvention.TRUE,
+            feature_params={
+                "static_toughness_mj_m3": 9.9,
+                "static_toughness_strain_span": 0.04,
+                "static_toughness_peak_stress_clamped_mpa": 100.0,
+            },
+        )
+    )
+    CurveRecordContract(
+        **_make_curve_base(
+            stress_convention=StressConvention.LOAD_ONLY,
+            peak_stress_mpa=None,
+            feature_params={"static_toughness_mj_m3": 9.9},
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# 规则 4：预颈缩真应力-真应变换算守卫
+# ---------------------------------------------------------------------------
+
+
+def test_rule4_pre_necking_true_stress_strain_conversion_guard() -> None:
+    strains = [0.0, 0.02, 0.05, 0.10]
+    stresses = [0.0, 220.0, 340.0, 420.0]
+
+    # 致密金属 + engineering + epsilon <= epsilon_peak 精确换算
+    res = convert_engineering_to_true_pre_necking(
+        strains,
+        stresses,
+        stress_convention="engineering",
+        material_class="金属",
+    )
+    assert not res.truncated
+    assert res.peak_index == 3
+    assert res.peak_strain == pytest.approx(0.10)
+    assert res.true_strain == pytest.approx([math.log(1.0 + e) for e in strains])
+    assert res.true_stress_mpa == pytest.approx([s * (1.0 + e) for e, s in zip(strains, stresses)])
+
+    # 越过最大力点（颈缩段）默认稳定拒绝
+    post_neck_strains = [0.0, 0.02, 0.05, 0.10, 0.14]
+    post_neck_stresses = [0.0, 220.0, 340.0, 420.0, 380.0]
+    with pytest.raises(ValueError, match="颈缩起始点"):
+        convert_engineering_to_true_pre_necking(
+            post_neck_strains,
+            post_neck_stresses,
+            stress_convention="engineering",
+            material_class="金属",
+        )
+
+    # 显式允许截断时精确截断至最大力点
+    trunc = convert_engineering_to_true_pre_necking(
+        post_neck_strains,
+        post_neck_stresses,
+        stress_convention="engineering",
+        material_class="金属",
+        allow_truncate=True,
+    )
+    assert trunc.truncated
+    assert len(trunc.true_strain) == 4
+    assert trunc.true_strain[-1] == pytest.approx(math.log(1.10))
+    assert trunc.true_stress_mpa[-1] == pytest.approx(420.0 * 1.10)
+
+    # 显式传入更小 peak_strain 时越界拒绝
+    with pytest.raises(ValueError, match="颈缩起始点"):
+        convert_engineering_to_true_pre_necking(
+            strains,
+            stresses,
+            stress_convention="engineering",
+            material_class="金属",
+            peak_strain=0.05,
+        )
+
+    # 含 epsilon <= -1 非法输入拒绝（即便 allow_truncate=True）
+    for bad_eps in (-1.0, -1.2):
+        with pytest.raises(ValueError, match="<="):
+            convert_engineering_to_true_pre_necking(
+                [0.0, bad_eps],
+                [0.0, 100.0],
+                stress_convention="engineering",
+                material_class="金属",
+                allow_truncate=True,
+            )
+
+    # 非金属（高分子/复材/陶瓷）稳定拒绝
+    for non_metal in ("高分子", "复材", "陶瓷"):
+        with pytest.raises(ValueError, match="致密金属"):
+            convert_engineering_to_true_pre_necking(
+                strains,
+                stresses,
+                stress_convention="engineering",
+                material_class=non_metal,
+            )
+
+    # 非 engineering 口径（true / load_only / unknown）稳定拒绝
+    for bad_conv in ("true", "load_only", "unknown"):
+        with pytest.raises(ValueError, match="engineering"):
+            convert_engineering_to_true_pre_necking(
+                strains,
+                stresses,
+                stress_convention=bad_conv,
+                material_class="金属",
+            )
+
+
+# ---------------------------------------------------------------------------
+# 规则 5：sigma_y / E 弹性极限应变数量级校验（标量侧 + 曲线侧）
+# ---------------------------------------------------------------------------
+
+
+def test_rule5_yield_to_modulus_scalar_and_material_windows() -> None:
+    # 退火纯铜/纯铝 (~4e-4)、块体非晶 (~0.018)、PEEK (~0.028) 均不被误报
+    copper = validate_scalar_metrics(
+        {"rp02_mpa": 46.0, "youngs_modulus_gpa": 115.0}, material_class="金属"
+    )
+    assert copper.ok and not copper.warnings
+
+    bmg = validate_scalar_metrics(
+        {"rp02_mpa": 1800.0, "youngs_modulus_gpa": 100.0}, material_class="金属"
+    )
+    assert bmg.ok and not bmg.warnings
+
+    peek = validate_scalar_metrics(
+        {"yield_strength_mpa": 98.0, "youngs_modulus_mpa": 3500.0}, material_class="高分子"
+    )
+    assert peek.ok and not peek.warnings
+
+    # MPa/GPa 差 1000 倍单位错位被精准捕获（标量侧硬拦截）
+    with pytest.raises(ValidationError, match="高危单位错位"):
+        _make_scalar(
+            {"rp02_mpa": 400.0, "youngs_modulus_mpa": 200.0},  # 误把 200 GPa 写成 200 MPa -> ratio=2.0
+            material_class="金属",
+        )
+    with pytest.raises(ValidationError, match="高危单位错位"):
+        _make_scalar(
+            {"rp02_mpa": 0.4, "youngs_modulus_mpa": 200000.0},  # 误把 400 MPa 写成 0.4 -> ratio=2e-6
+            material_class="金属",
+        )
+
+    # 非极端越界（如金属 ratio=0.05 超出 [2e-4, 2.5e-2] 但 <= 0.5）：标量侧仅软告警不阻断入库
+    _make_scalar({"rp02_mpa": 500.0, "youngs_modulus_gpa": 10.0}, material_class="金属")
+    soft = validate_scalar_metrics(
+        {"rp02_mpa": 500.0, "youngs_modulus_gpa": 10.0}, material_class="金属"
+    )
+    assert soft.ok
+    assert [w.code for w in soft.warnings] == ["yield_to_modulus_out_of_window"]
+
+    # 直接评估工具验证
+    ev = evaluate_yield_to_modulus(400.0, 200.0, material_class="金属")
+    assert ev.status == "extreme_unit_mismatch"
+
+
+@pytest.mark.curves
+def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: Path) -> None:
+    pytest.importorskip("numpy")
+    runner = CliRunner()
+
+    def _run_curve(cfg_dict: dict, csv_text: str, name: str):
+        sub = tmp_path / name
+        inputs = sub / "inputs"
+        inputs.mkdir(parents=True)
+        cfg_path = sub / "cfg.yaml"
+        db = sub / "kb.db"
+        cfg_path.write_text(yaml.safe_dump(cfg_dict), encoding="utf-8")
+        (inputs / "specimen.csv").write_text(csv_text, encoding="utf-8")
+        res = runner.invoke(
+            app,
+            [
+                "ingest",
+                "curves",
+                "--config",
+                str(cfg_path),
+                "--input-dir",
+                str(inputs),
+                "--channels-dir",
+                str(sub / "channels"),
+                "--db",
+                str(db),
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        with sqlite_session(db, readonly=True) as conn:
+            curve = dict(conn.execute("SELECT * FROM curve_records").fetchone())
+            exp = dict(conn.execute("SELECT * FROM experiment_records").fetchone())
+            flags = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT entry_kind, flag_code, human_verdict, rule_version FROM validity_reviews"
+                ).fetchall()
+            ]
+        return db, curve, exp, flags
+
+    # 1) 金属正常曲线（退火纯铜：E=115000 MPa, sigma_y~46 MPa, ratio~4e-4）-> 0 flag 且可换算真应力
+    metal_cfg = yaml.safe_load(METAL_CFG.read_bytes())
+    metal_cfg["extraction"]["strain_range"] = [0.0001, 0.0003]
+    copper_csv = (
+        "strain,stress\n"
+        "0.00010,11.5\n"
+        "0.00015,17.25\n"
+        "0.00020,23.0\n"
+        "0.00025,28.75\n"
+        "0.00030,34.5\n"
+        "0.00240,46.0\n"
+        "0.05000,150.0\n"
+        "0.15000,210.0\n"
+        "0.20000,160.0\n"
+    )
+    db_cu, curve_cu, exp_cu, flags_cu = _run_curve(metal_cfg, copper_csv, "copper")
+    params_cu = json.loads(curve_cu["feature_params_json"])
+    assert params_cu["true_stress_conversion_eligible"] is True
+    assert params_cu["static_toughness_mj_m3"] > 0
+    assert params_cu["yield_to_modulus_status"] == "ok"
+    assert params_cu["yield_to_modulus_stress_source"] == "offset_yield_02_mpa"
+    assert params_cu["yield_to_modulus_ratio"] == pytest.approx(46.0 / 115000.0, rel=0.05)
+    assert flags_cu == []
+    assert exp_cu["auto_review_status"] == "pass_preliminary"
+    assert run_audit(db_cu, results_dir=tmp_path / "empty_res").passed
+
+    # 2) 曲线侧高危单位错位（把百分数应变误当小数导入，导致 E 缩小 100 倍、ratio > 0.5）
+    # -> 写入 auto_flag (绝不阻断入库、绝不写 human_verdict) 且 auto_review_status='review_required'
+    bad_unit_cfg = yaml.safe_load(PEEK_CFG.read_bytes())
+    bad_unit_cfg["extraction"]["strain_range"] = [0.05, 0.25]  # 原始应变实为 % 却按 ratio 读入
+    bad_unit_csv = (
+        "strain,stress\n"
+        "0.05,1.75\n"
+        "0.10,3.50\n"
+        "0.15,5.25\n"
+        "0.20,7.00\n"
+        "0.25,8.75\n"
+        "2.80,98.0\n"
+        "4.00,90.0\n"
+    )
+    _, curve_bad, exp_bad, flags_bad = _run_curve(bad_unit_cfg, bad_unit_csv, "bad_unit")
+    params_bad = json.loads(curve_bad["feature_params_json"])
+    assert params_bad["true_stress_conversion_eligible"] is False
+    assert params_bad["yield_to_modulus_status"] == "extreme_unit_mismatch"
+    assert exp_bad["auto_review_status"] == "review_required"
+    assert [f["flag_code"] for f in flags_bad] == [CurveAutoFlagCode.YIELD_TO_MODULUS_UNIT_MISMATCH]
+    assert all(f["entry_kind"] == "auto_flag" and f["human_verdict"] is None for f in flags_bad)
+
+    # 3) 横梁位移表观斜率（slope_is_apparent_crosshead=True）严禁触发 sigma_y / E 误报
+    crosshead_cfg = yaml.safe_load(PEEK_CFG.read_bytes())
+    crosshead_cfg["strain_method"] = "crosshead_displacement"
+    crosshead_cfg["extraction"]["strain_range"] = [0.05, 0.25]
+    _, curve_ch, exp_ch, flags_ch = _run_curve(crosshead_cfg, bad_unit_csv, "crosshead_skip")
+    params_ch = json.loads(curve_ch["feature_params_json"])
+    assert curve_ch["slope_is_apparent_crosshead"] == 1
+    assert params_ch["yield_to_modulus_skip_reason"] == "apparent_crosshead_slope"
+    assert "yield_to_modulus_ratio" not in params_ch
+    assert flags_ch == []
+    assert exp_ch["auto_review_status"] == "pass_preliminary"
+
+    # 4) 金属 true 口径曲线不计算工程韧度上界，且标记不可再做工程->真应力换算
+    true_cfg = yaml.safe_load(METAL_CFG.read_bytes())
+    true_cfg["stress_convention"] = "true"
+    true_cfg["extraction"]["strain_range"] = [0.0001, 0.0003]
+    _, curve_true, _, _ = _run_curve(true_cfg, copper_csv, "metal_true")
+    params_true = json.loads(curve_true["feature_params_json"])
+    assert "static_toughness_mj_m3" not in params_true
+    assert params_true["true_stress_conversion_eligible"] is False
+
+    # 5) 块体非晶（ratio~0.018）与 PEEK（ratio~0.028）曲线侧均不被误报；
+    #    金属非极端越窗（ratio=0.06 超出 [2e-4, 2.5e-2] 但 <= 0.5）触发软标旗 YIELD_TO_MODULUS_ANOMALY
+    bmg_cfg = yaml.safe_load(METAL_CFG.read_bytes())
+    bmg_cfg["extraction"]["strain_range"] = [0.0005, 0.0020]
+    bmg_csv = (
+        "strain,stress\n"
+        "0.0005,50.0\n0.0008,80.0\n0.0012,120.0\n0.0016,160.0\n0.0020,200.0\n"
+        "0.0180,1800.0\n0.0200,1800.0\n"
+    )
+    _, curve_bmg, exp_bmg, flags_bmg = _run_curve(bmg_cfg, bmg_csv, "bmg")
+    assert json.loads(curve_bmg["feature_params_json"])["yield_to_modulus_status"] == "ok"
+    assert flags_bmg == [] and exp_bmg["auto_review_status"] == "pass_preliminary"
+
+    peek_cfg = yaml.safe_load(PEEK_CFG.read_bytes())
+    peek_csv = (
+        "strain,stress\n"
+        "0.0005,1.75\n0.0010,3.50\n0.0015,5.25\n0.0020,7.00\n0.0025,8.75\n"
+        "0.0300,98.0\n0.0600,72.0\n"
+    )
+    _, curve_pk, exp_pk, flags_pk = _run_curve(peek_cfg, peek_csv, "peek_ok")
+    params_pk = json.loads(curve_pk["feature_params_json"])
+    assert params_pk["yield_to_modulus_status"] == "ok"
+    assert params_pk["true_stress_conversion_eligible"] is False
+    assert flags_pk == [] and exp_pk["auto_review_status"] == "pass_preliminary"
+
+    anom_csv = (
+        "strain,stress\n"
+        "0.0005,5.0\n0.0008,8.0\n0.0012,12.0\n0.0016,16.0\n0.0020,20.0\n"
+        "0.0650,600.0\n"  # E=10000 MPa, peak=600 MPa -> ratio=0.06 (out of metal [2e-4, 2.5e-2])
+    )
+    _, curve_an, exp_an, flags_an = _run_curve(bmg_cfg, anom_csv, "metal_anom")
+    assert json.loads(curve_an["feature_params_json"])["yield_to_modulus_status"] == "out_of_material_window"
+    assert [f["flag_code"] for f in flags_an] == [CurveAutoFlagCode.YIELD_TO_MODULUS_ANOMALY]
+    assert exp_an["auto_review_status"] == "review_required"
+    assert all(f["entry_kind"] == "auto_flag" and f["human_verdict"] is None for f in flags_an)
+
+
+# ---------------------------------------------------------------------------
+# tkb audit 只读账本核验（规则 1/2/3/5 拦截与软告警）
+# ---------------------------------------------------------------------------
+
+
+def test_audit_catches_scalar_and_curve_toughness_violations_and_surfaces_soft_warnings(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "audit_phys.db"
+    init_database(db)
+    empty_res = tmp_path / "results"
+    empty_res.mkdir()
+
+    with sqlite_session(db) as conn:
+        conn.executescript(
+            """
+            INSERT INTO datasets(dataset_id, name, data_modality, origin) VALUES
+                ('ds_s', 'Scalars', 'scalar_table', 'public_dataset'),
+                ('ds_c', 'Curves', 'public_curve_only', 'public_dataset');
+            INSERT INTO ingest_batches(batch_id, dataset_id, importer_version, status) VALUES
+                ('b_s', 'ds_s', 'v1', 'succeeded'),
+                ('b_c', 'ds_c', 'v1', 'succeeded');
+            INSERT INTO experiment_records(record_id, dataset_id, batch_id, source_record_id,
+                data_modality, origin, material_class, strain_method) VALUES
+                ('rec_eng_legacy', 'ds_c', 'b_c', 'legacy.csv', 'public_curve_only', 'public_dataset', '高分子', 'unknown'),
+                ('rec_eng_bad', 'ds_c', 'b_c', 'bad.csv', 'public_curve_only', 'public_dataset', '金属', 'extensometer'),
+                ('rec_true_ok', 'ds_c', 'b_c', 'true.csv', 'public_curve_only', 'public_dataset', '金属', 'extensometer');
+            """
+        )
+        # 合法 + 仅触发软告警的标量记录（金属 ratio=0.04 超出 [2e-4, 2.5e-2] 但 <= 0.5）
+        conn.execute(
+            """
+            INSERT INTO scalar_benchmarks(
+                benchmark_id, dataset_id, batch_id, source_row_id, material_class,
+                process_params_json, reported_metrics_json, raw_row_json
+            ) VALUES (
+                'sb_soft', 'ds_s', 'b_s', '1', '金属',
+                '{"t":23}', '{"rp02_mpa":400,"rm_mpa":500,"youngs_modulus_gpa":10}', '{"id":1}'
+            )
+            """
+        )
+        # 历史未含韧度的工程曲线 + 含超界韧度的 true 曲线 -> 均不误报
+        conn.execute(
+            """
+            INSERT INTO curve_records(
+                curve_id, record_id, data_modality, source_file_rel, file_sha256,
+                point_count, stress_convention, strain_method, peak_stress_mpa,
+                extractor_version, feature_params_json
+            ) VALUES
+                ('c_legacy', 'rec_eng_legacy', 'public_curve_only', 'legacy.csv', ?, 50,
+                 'engineering', 'unknown', 80.0, 'curve_extract_v1', '{}'),
+                ('c_true', 'rec_true_ok', 'public_curve_only', 'true.csv', ?, 50,
+                 'true', 'extensometer', 500.0, 'curve_extract_v2',
+                 '{"static_toughness_mj_m3": 999.0, "static_toughness_strain_span": 0.05}')
+            """,
+            ("a" * 64, "b" * 64),
+        )
+
+    rep_ok = run_audit(db, results_dir=empty_res)
+    assert rep_ok.passed
+    soft_check = next(c for c in rep_ok.checks if c.name == "scalar_physics_soft_warnings")
+    assert soft_check.passed
+    assert "sb_soft: yield_to_modulus_out_of_window" in soft_check.detail
+
+    # 注入违背规则 1/2 的标量记录与违背规则 3 的工程曲线韧度记录 -> 必须被 audit 捕获
+    with sqlite_session(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO scalar_benchmarks(
+                benchmark_id, dataset_id, batch_id, source_row_id, material_class,
+                process_params_json, reported_metrics_json, raw_row_json
+            ) VALUES (
+                'sb_bad', 'ds_s', 'b_s', '2', '金属',
+                '{"t":23}', '{"rp02_mpa":600,"rm_mpa":500,"z_ratio":1.0}', '{"id":2}'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO curve_records(
+                curve_id, record_id, data_modality, source_file_rel, file_sha256,
+                point_count, stress_convention, strain_method, peak_stress_mpa,
+                extractor_version, feature_params_json
+            ) VALUES (
+                'c_bad_ut', 'rec_eng_bad', 'public_curve_only', 'bad.csv', ?, 50,
+                'engineering', 'extensometer', 100.0, 'curve_extract_v2',
+                '{"static_toughness_mj_m3": 9.0, "static_toughness_strain_span": 0.05, "static_toughness_peak_stress_clamped_mpa": 100.0}'
+            )
+            """,
+            ("c" * 64,),
+        )
+
+    rep_bad = run_audit(db, results_dir=empty_res)
+    assert not rep_bad.passed
+    failed_map = {c.name: c.detail for c in rep_bad.checks if not c.passed}
+    assert set(failed_map) == {"scalar_physics_constraints", "curve_toughness_bounds"}
+    assert "sb_bad: yield_exceeds_tensile_strength" in failed_map["scalar_physics_constraints"]
+    assert "sb_bad: reduction_of_area_out_of_bounds" in failed_map["scalar_physics_constraints"]
+    assert "c_bad_ut" in failed_map["curve_toughness_bounds"]
+
+
+def test_scalar_ingest_cli_blocks_hard_physics_violation_and_allows_soft_warning(
+    tmp_path: Path,
+) -> None:
+    runner = CliRunner()
+    db = tmp_path / "scalar_cli.db"
+    cfg_path = tmp_path / "scalar_metal.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "dataset_id": "metal.scalar.test",
+                "name": "Metal scalar test",
+                "origin": "public_dataset",
+                "source_uri": "https://example.org/metal-scalar",
+                "material_class": "金属",
+                "process_param_columns": {"temperature_c": {"source_column": "temp"}},
+                "metric_columns": {
+                    "rp02_mpa": {"source_column": "rp02"},
+                    "rm_mpa": {"source_column": "rm"},
+                    "youngs_modulus_gpa": {"source_column": "e_gpa"},
+                    "ag_pct": {"source_column": "ag"},
+                    "elongation_after_fracture_pct": {"source_column": "a"},
+                    "reduction_of_area_pct": {"source_column": "z"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    csv_path = tmp_path / "table.csv"
+
+    # 1) 硬违背（rp02 > rm）必须阻断入库且零脏数据
+    csv_path.write_text("temp,rp02,rm,e_gpa,ag,a,z\n23,600,500,200,10,18,50\n", encoding="utf-8")
+    res_bad = runner.invoke(
+        app, ["ingest", "scalar", "--config", str(cfg_path), "--file", str(csv_path), "--db", str(db)]
+    )
+    assert res_bad.exit_code != 0
+    with sqlite_session(db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM scalar_benchmarks").fetchone()[0] == 0
+
+    # 2) 合法行 + 非极端软告警行（金属 ratio=0.04 超出 [2e-4, 2.5e-2] 但 <= 0.5）可入库并通过 audit
+    csv_path.write_text(
+        "temp,rp02,rm,e_gpa,ag,a,z\n"
+        "23,350,520,200,10,18,50\n"
+        "23,400,520,10,8,15,40\n",
+        encoding="utf-8",
+    )
+    res_ok = runner.invoke(
+        app, ["ingest", "scalar", "--config", str(cfg_path), "--file", str(csv_path), "--db", str(db)]
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    with sqlite_session(db, readonly=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM scalar_benchmarks").fetchone()[0] == 2
+    empty_res = tmp_path / "res"
+    empty_res.mkdir()
+    audit_rep = run_audit(db, results_dir=empty_res)
+    assert audit_rep.passed
+    soft = next(c for c in audit_rep.checks if c.name == "scalar_physics_soft_warnings")
+    assert "yield_to_modulus_out_of_window" in soft.detail
+

@@ -1,7 +1,13 @@
 from tensile_kb.domain.enums import CurveAutoFlagCode as Flag
+from tensile_kb.domain.mechanics import (
+    assess_true_stress_conversion_eligibility,
+    compute_engineering_static_toughness,
+    evaluate_yield_to_modulus,
+)
 
-EXTRACTOR_VERSION = "curve_extract_v1"
-CURVE_RULE_VERSION = "curve_rules_v1"
+EXTRACTOR_VERSION = "curve_extract_v2"
+CURVE_RULE_VERSION = "curve_rules_v2"
+OFFSET_YIELD_STRAIN = 0.002
 
 
 def _drops(signal, peak_index, minimum):
@@ -31,10 +37,47 @@ def _drops(signal, peak_index, minimum):
     return events
 
 
+def _estimate_offset_yield_02(pre_peak_rows, slope, intercept, min_strain):
+    """基于拟合直线斜率与截距，在最大力点之前估算 0.2% 残余应变偏置屈服应力."""
+    if slope <= 0:
+        return None
+    pts = [
+        (r["strain"], r["stress_mpa"])
+        for r in pre_peak_rows
+        if "strain" in r and "stress_mpa" in r and r["strain"] >= min_strain
+    ]
+    if len(pts) < 2:
+        return None
+    prev_e, prev_s = pts[0]
+    prev_diff = prev_s - (slope * (prev_e - OFFSET_YIELD_STRAIN) + intercept)
+    for cur_e, cur_s in pts[1:]:
+        cur_diff = cur_s - (slope * (cur_e - OFFSET_YIELD_STRAIN) + intercept)
+        if prev_diff > 0.0 >= cur_diff and cur_diff != prev_diff:
+            frac = prev_diff / (prev_diff - cur_diff)
+            e_cross = prev_e + frac * (cur_e - prev_e)
+            s_cross = prev_s + frac * (cur_s - prev_s)
+            if e_cross > OFFSET_YIELD_STRAIN and s_cross > 0.0:
+                return float(s_cross)
+        prev_e, prev_s, prev_diff = cur_e, cur_s, cur_diff
+    return None
+
+
 def extract_curve_features(rows, cfg):
     import numpy as np
 
     params = cfg.extraction.model_dump(mode="json")
+    has_strain = "strain" in rows[0]
+    has_stress = "stress_mpa" in rows[0]
+    eligible, eligible_reason = assess_true_stress_conversion_eligibility(
+        cfg.stress_convention,
+        cfg.material_class,
+        has_strain=has_strain,
+        has_stress=has_stress and cfg.stress_convention != "load_only",
+    )
+    params.update(
+        true_stress_conversion_eligible=eligible,
+        true_stress_conversion_reason=eligible_reason,
+    )
     features = {
         "feature_params": params,
         "linear_slope_mpa": None,
@@ -51,7 +94,7 @@ def extract_curve_features(rows, cfg):
     drop_key = (
         "load_n"
         if "load_n" in rows[0]
-        else ("stress_mpa" if "stress_mpa" in rows[0] and cfg.stress_convention != "load_only" else None)
+        else ("stress_mpa" if has_stress and cfg.stress_convention != "load_only" else None)
     )
     if drop_key is not None:
         drop_signal = [r[drop_key] for r in rows]
@@ -72,11 +115,32 @@ def extract_curve_features(rows, cfg):
     if cfg.stress_convention == "load_only":
         params["peak_load_n"] = max((r["load_n"] for r in rows if "load_n" in r), default=None)
         return features, flags
-    if "stress_mpa" not in rows[0]:
+    if not has_stress:
         return features, flags
     stress_signal = [r["stress_mpa"] for r in rows]
     peak = int(np.argmax(stress_signal))
     features.update(peak_stress_mpa=stress_signal[peak], strain_at_peak=rows[peak].get("strain"))
+
+    # 规则 3：仅限 engineering 应力口径计算静力韧度 U_T 并强制核验数学上下界
+    if cfg.stress_convention == "engineering" and has_strain:
+        paired_strain = [r["strain"] for r in rows if "strain" in r and "stress_mpa" in r]
+        paired_stress = [r["stress_mpa"] for r in rows if "strain" in r and "stress_mpa" in r]
+        if len(paired_strain) >= 2:
+            toughness = compute_engineering_static_toughness(paired_strain, paired_stress)
+            params.update(
+                static_toughness_method=toughness.method,
+                static_toughness_strain_span=toughness.strain_span,
+                static_toughness_peak_stress_clamped_mpa=toughness.peak_stress_clamped_mpa,
+                static_toughness_backstep_points_skipped=toughness.skipped_backstep_points,
+            )
+            if toughness.toughness_mj_m3 is not None:
+                params.update(
+                    static_toughness_mj_m3=toughness.toughness_mj_m3,
+                    static_toughness_upper_bound_mj_m3=toughness.upper_bound_mj_m3,
+                )
+            else:
+                params["static_toughness_skip_reason"] = toughness.skip_reason
+
     interval = cfg.extraction.strain_range
     if interval:
         points = [
@@ -91,22 +155,71 @@ def extract_curve_features(rows, cfg):
             dx, dy = x - x.mean(), y - y.mean()
             if np.ptp(x) > 0:
                 slope = float((dx @ dy) / (dx @ dx))
+                intercept = float(y.mean() - slope * x.mean())
                 residual = dy - slope * dx
                 r2 = (
                     float(np.clip(1 - (residual @ residual) / (dy @ dy), 0, 1))
                     if np.ptp(y) > 0
                     else 1.0
                 )
+                apparent = cfg.strain_method in {"crosshead_displacement", "unknown"}
                 features.update(
                     linear_slope_mpa=slope,
                     linear_r2=r2,
                     slope_strain_range=interval,
                     slope_point_count=len(x),
-                    slope_is_apparent_crosshead=cfg.strain_method
-                    in {"crosshead_displacement", "unknown"},
+                    slope_is_apparent_crosshead=apparent,
                 )
                 if r2 < cfg.extraction.min_linear_r2:
                     flags.append(Flag.LOW_LINEAR_R2)
+
+                # 规则 5：sigma_y / E 数量级软标旗联动（横梁位移表观斜率严禁参与）
+                if apparent:
+                    params["yield_to_modulus_skip_reason"] = "apparent_crosshead_slope"
+                else:
+                    offset_yield = _estimate_offset_yield_02(
+                        rows[: peak + 1], slope, intercept, interval[0]
+                    )
+                    peak_stress = features["peak_stress_mpa"]
+                    if offset_yield is not None and (
+                        peak_stress is None or offset_yield <= peak_stress
+                    ):
+                        params["offset_yield_02_mpa"] = offset_yield
+                        sigma_ref = offset_yield
+                        sigma_source = "offset_yield_02_mpa"
+                    elif peak_stress is not None and peak_stress > 0.0:
+                        sigma_ref = float(peak_stress)
+                        sigma_source = "peak_stress_mpa_proxy"
+                    else:
+                        sigma_ref = None
+                        sigma_source = None
+
+                    if sigma_ref is not None:
+                        if slope <= 0.0:
+                            params.update(
+                                yield_to_modulus_stress_mpa=sigma_ref,
+                                yield_to_modulus_stress_source=sigma_source,
+                                yield_to_modulus_status="extreme_unit_mismatch",
+                            )
+                            flags.append(Flag.YIELD_TO_MODULUS_UNIT_MISMATCH)
+                        else:
+                            ym = evaluate_yield_to_modulus(
+                                sigma_ref, slope, material_class=cfg.material_class
+                            )
+                            params.update(
+                                yield_to_modulus_ratio=ym.ratio,
+                                yield_to_modulus_stress_mpa=sigma_ref,
+                                yield_to_modulus_stress_source=sigma_source,
+                                yield_to_modulus_status=ym.status,
+                            )
+                            if ym.expected_window is not None:
+                                params["yield_to_modulus_expected_window"] = list(
+                                    ym.expected_window
+                                )
+                            if ym.status == "extreme_unit_mismatch":
+                                flags.append(Flag.YIELD_TO_MODULUS_UNIT_MISMATCH)
+                            elif ym.status == "out_of_material_window":
+                                flags.append(Flag.YIELD_TO_MODULUS_ANOMALY)
             else:
                 params["slope_skip_reason"] = "zero_strain_variance"
                 flags.append(Flag.INSUFFICIENT_FIT_POINTS)
