@@ -665,19 +665,39 @@ def _detect_confirmed_fracture_index(
     floor_ratio: float = FRACTURE_COLLAPSE_FLOOR_RATIO,
     reload_reject_ratio: float = FRACTURE_RELOAD_REJECT_RATIO,
 ) -> int | None:
-    """定位首个非卸载的峰后完全断裂坍塌点（排除应变回退的弹性/塑性卸载及循环重载）."""
-    peak_idx = max(range(len(sig_clamped)), key=lambda i: sig_clamped[i])
-    peak_eps = eps_vals[peak_idx]
+    """线性 O(N) 定位首个非卸载的峰后完全断裂坍塌点.
+
+    判定要求：
+    1. 仅在应力首次由上方跌入低载区（`sig[i-1] > floor` 且 `sig[i] <= floor`）时检查，
+       禁止拿卸载后低载平台上的后续重复点重新冒充断裂；
+    2. 失载时不得处于应变回退卸载状态（`eps[i] >= running_max_eps` 且 `eps[i] >= eps[i-1]`）；
+    3. 后续所有采样点不得重新加载超过 `reload_reject_ratio * R_m`（逆序预计算后缀最大值，O(N)）。
+    """
+    n = len(sig_clamped)
+    peak_idx = max(range(n), key=lambda i: sig_clamped[i])
     floor_stress = floor_ratio * rm
     reload_limit = reload_reject_ratio * rm
-    for i in range(peak_idx + 1, len(sig_clamped)):
-        if (
-            sig_clamped[i] <= floor_stress
-            and eps_vals[i] >= peak_eps - PEAK_STRAIN_TOL
+
+    # suffix_max[i] = max(sig_clamped[i + 1:], default=0.0)
+    suffix_max = [0.0] * n
+    running_suffix = 0.0
+    for i in range(n - 2, -1, -1):
+        running_suffix = max(running_suffix, sig_clamped[i + 1])
+        suffix_max[i] = running_suffix
+
+    running_max_eps = eps_vals[0]
+    for i in range(1, peak_idx + 1):
+        running_max_eps = max(running_max_eps, eps_vals[i])
+
+    for i in range(peak_idx + 1, n):
+        entering_low_load = sig_clamped[i - 1] > floor_stress and sig_clamped[i] <= floor_stress
+        non_unloading = (
+            eps_vals[i] >= running_max_eps - PEAK_STRAIN_TOL
             and eps_vals[i] >= eps_vals[i - 1] - PEAK_STRAIN_TOL
-            and all(s <= reload_limit for s in sig_clamped[i + 1 :])
-        ):
+        )
+        if entering_low_load and non_unloading and suffix_max[i] <= reload_limit:
             return i
+        running_max_eps = max(running_max_eps, eps_vals[i])
     return None
 
 
@@ -693,10 +713,11 @@ def compute_engineering_static_toughness(
     1. 先对断后传感器负向振铃做非负钳零 `sigma_+ = max(sigma_eng, 0)`；
     2. 维护历史最大应变前沿 `high_eps` 与前一点 `(prev_eps, prev_sig)`，同应变垂直跌零不增面积，
        卸载回退跳过，重新越过前沿时按实际重载线段线性插值积分；
-    3. 整段记录积分记为 `recorded_interval_energy_mj_m3` 并核验 `0 < E <= R_m * delta_eps * (1 + 1e-6)`；
-    4. 仅在峰后非卸载方向（`eps >= eps_peak` 且非应变回退卸载）出现完全断裂失载
-       （`sigma_+ <= fracture_floor_ratio * R_m` 且后续无明显重载）时，将积分**截断至该确认断裂点**
-       记为 `toughness_mj_m3`（隔离断后传感器残余正偏置尾段）；完整试样卸载或截断曲线省略 `toughness_mj_m3`。
+    3. 若全记录无有效前进加载面积（`full_area <= 0`，如全程反向卸载），返回能量不可用及明确
+       跳过原因 `no_forward_loading_area`，不中止整批导入；否则核验并记录 `recorded_interval_energy_mj_m3`；
+    4. 仅在峰后非卸载方向首次失载（`sigma_+ <= fracture_floor_ratio * R_m` 且后续无明显重载）
+       且断裂前段具备正应变跨度与正加载面积时，在确认断裂点截断写入 `toughness_mj_m3`；
+       退化断裂前缀（如从峰值直接垂直跌零）保留有效区间能量并省略 `toughness_mj_m3`。
     """
     if len(strains) != len(stresses_mpa) or len(strains) < 2:
         raise ValueError("计算静力韧度需要长度一致且不少于 2 个点的应变与应力序列")
@@ -732,6 +753,20 @@ def compute_engineering_static_toughness(
         )
 
     full_area, skipped = _integrate_forward_strain_energy(eps_vals, sig_clamped)
+    if full_area <= 0.0:
+        return StaticToughnessResult(
+            toughness_mj_m3=None,
+            recorded_interval_energy_mj_m3=None,
+            upper_bound_mj_m3=None,
+            recorded_interval_upper_bound_mj_m3=None,
+            peak_stress_clamped_mpa=rm,
+            strain_span=full_strain_span,
+            recorded_interval_strain_span=full_strain_span,
+            skipped_backstep_points=skipped,
+            fracture_drop_observed=False,
+            fracture_index=None,
+            skip_reason="no_forward_loading_area",
+        )
     validate_engineering_static_toughness(full_area, rm, full_strain_span)
 
     fracture_idx = _detect_confirmed_fracture_index(
@@ -742,6 +777,20 @@ def compute_engineering_static_toughness(
         frac_sig = sig_clamped[: fracture_idx + 1]
         frac_span = max(frac_eps) - min(frac_eps)
         frac_area, _ = _integrate_forward_strain_energy(frac_eps, frac_sig)
+        if frac_span <= 0.0 or frac_area <= 0.0:
+            return StaticToughnessResult(
+                toughness_mj_m3=None,
+                recorded_interval_energy_mj_m3=full_area,
+                upper_bound_mj_m3=None,
+                recorded_interval_upper_bound_mj_m3=rm * full_strain_span,
+                peak_stress_clamped_mpa=rm,
+                strain_span=full_strain_span,
+                recorded_interval_strain_span=full_strain_span,
+                skipped_backstep_points=skipped,
+                fracture_drop_observed=True,
+                fracture_index=fracture_idx,
+                skip_reason="degenerate_pre_fracture_loading_segment",
+            )
         validate_engineering_static_toughness(frac_area, rm, frac_span)
         return StaticToughnessResult(
             toughness_mj_m3=frac_area,
@@ -842,8 +891,11 @@ def validate_curve_feature_params_toughness(
                             )
 
         if has_interval:
-            raw_int_span = feature_params.get(
-                "recorded_interval_strain_span", feature_params.get("static_toughness_strain_span")
+            uses_legacy_span = "recorded_interval_strain_span" not in feature_params
+            raw_int_span = (
+                feature_params.get("static_toughness_strain_span")
+                if uses_legacy_span
+                else feature_params["recorded_interval_strain_span"]
             )
             if raw_int_span is None:
                 errors.append(
@@ -857,21 +909,23 @@ def validate_curve_feature_params_toughness(
                 )
                 validate_engineering_static_toughness(energy, rm, int_span)
                 if "recorded_interval_upper_bound_mj_m3" in feature_params:
-                    raw_int_upper = feature_params["recorded_interval_upper_bound_mj_m3"]
+                    upper_key = "recorded_interval_upper_bound_mj_m3"
+                elif uses_legacy_span and not has_ut and "static_toughness_upper_bound_mj_m3" in feature_params:
+                    upper_key = "static_toughness_upper_bound_mj_m3"
+                else:
+                    upper_key = None
+                if upper_key is not None:
+                    raw_int_upper = feature_params[upper_key]
                     if raw_int_upper is None:
-                        errors.append(
-                            "规则 3：recorded_interval_upper_bound_mj_m3 不可显式为空值 (null)"
-                        )
+                        errors.append(f"规则 3：{upper_key} 不可显式为空值 (null)")
                     else:
-                        int_upper = _finite_number(
-                            raw_int_upper, field_name="recorded_interval_upper_bound_mj_m3"
-                        )
+                        int_upper = _finite_number(raw_int_upper, field_name=upper_key)
                         expected_int = rm * int_span
                         if abs(int_upper - expected_int) > max(
                             1e-9, TOUGHNESS_UPPER_REL_TOL * expected_int
                         ):
                             errors.append(
-                                f"规则 3：recorded_interval_upper_bound_mj_m3 ({int_upper:.6g}) 与 "
+                                f"规则 3：{upper_key} ({int_upper:.6g}) 与 "
                                 f"R_m * delta_eps ({expected_int:.6g}) 不一致"
                             )
     except (ValueError, TypeError) as exc:

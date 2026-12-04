@@ -261,9 +261,79 @@ def test_rule3_static_toughness_computation_ringing_and_contract_bounds() -> Non
     with pytest.raises(ValueError, match="规则 3"):
         validate_engineering_static_toughness(4.01, 100.0, 0.04)
 
-    # 反向卸载曲线导致 U_T == 0 被拦截
-    with pytest.raises(ValueError, match="规则 3"):
-        compute_engineering_static_toughness([0.05, 0.04, 0.02], [10.0, 60.0, 100.0])
+    # 全程反向卸载曲线（无前进加载面积）：返回能量不可用与明确跳过原因，不中止整批导入
+    rev_res = compute_engineering_static_toughness([0.05, 0.04, 0.02], [10.0, 60.0, 100.0])
+    assert rev_res.toughness_mj_m3 is None
+    assert rev_res.recorded_interval_energy_mj_m3 is None
+    assert rev_res.skip_reason == "no_forward_loading_area"
+
+    # 长低载平台后重载（[0, 100, 0, ..., 0, 30]）：不判断裂，且扫描工作量严格随点数线性增长 O(N)
+    class _CountingSeq:
+        def __init__(self, data: list[float]) -> None:
+            self._data = data
+            self.reads = 0
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def __getitem__(self, item):
+            if isinstance(item, slice):
+                part = self._data[item]
+                self.reads += len(part)
+                return part
+            self.reads += 1
+            return self._data[item]
+
+    def _probe_plateau_work(n_zeros: int) -> tuple[bool, int]:
+        from tensile_kb.domain.mechanics import _detect_confirmed_fracture_index
+
+        eps = [float(i) * 1e-4 for i in range(n_zeros + 3)]
+        sig = [0.0, 100.0, *([0.0] * n_zeros), 30.0]
+        tracked_sig = _CountingSeq(sig)
+        idx = _detect_confirmed_fracture_index(eps, tracked_sig, 100.0)
+        out = compute_engineering_static_toughness(eps, sig)
+        assert idx is None and out.fracture_drop_observed is False
+        return out.fracture_drop_observed, tracked_sig.reads
+
+    frac_small, reads_small = _probe_plateau_work(200)
+    frac_large, reads_large = _probe_plateau_work(2000)
+    assert frac_small is False and frac_large is False
+    # 若为二次复杂度，点数扩大 ~10 倍会导致读取扩大 ~100 倍；线性实现应接近 ~10 倍（远小于 20 倍）
+    assert reads_large < reads_small * 15
+
+    # 旧版仅区间能量格式（使用 static_toughness_strain_span 回退）：同时核对旧上界，拒绝显式 null 或错上界
+    CurveRecordContract(
+        **_make_curve_base(
+            peak_stress_mpa=100.0,
+            feature_params={
+                "recorded_interval_energy_mj_m3": 4.0,
+                "static_toughness_strain_span": 0.05,
+                "static_toughness_upper_bound_mj_m3": 5.0,
+            },
+        )
+    )
+    with pytest.raises(ValidationError, match="null"):
+        CurveRecordContract(
+            **_make_curve_base(
+                peak_stress_mpa=100.0,
+                feature_params={
+                    "recorded_interval_energy_mj_m3": 4.0,
+                    "static_toughness_strain_span": 0.05,
+                    "static_toughness_upper_bound_mj_m3": None,
+                },
+            )
+        )
+    with pytest.raises(ValidationError, match="不一致"):
+        CurveRecordContract(
+            **_make_curve_base(
+                peak_stress_mpa=100.0,
+                feature_params={
+                    "recorded_interval_energy_mj_m3": 4.0,
+                    "static_toughness_strain_span": 0.05,
+                    "static_toughness_upper_bound_mj_m3": 9.0,
+                },
+            )
+        )
 
     # CurveRecordContract：engineering 口径拦截异常 U_T、峰值冲突与显式 null，允许历史缺字段
     CurveRecordContract(
@@ -693,6 +763,70 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     p_ft = json.loads(curve_ft["feature_params_json"])
     assert p_ft["static_toughness_mj_m3"] == pytest.approx(1.5)
     assert p_ft["recorded_interval_energy_mj_m3"] == pytest.approx(3.95)
+
+    # 1c-iii) 峰后回退卸载至零后追加重复零载平台（ε=[0, 0.10, 0.20, 0.1985, 0.1985], σ=[0, 400, 300, 0, 0]）：
+    # 必须保留 55 MJ/m^3 区间能量且绝不写成静力韧度
+    _, curve_un_plat, _, _ = _run_curve(
+        backstep_metal_cfg,
+        "strain,stress\n0.0,0.0\n0.10,400.0\n0.20,300.0\n0.1985,0.0\n0.1985,0.0\n",
+        "unload_then_zero_plateau",
+    )
+    p_up = json.loads(curve_un_plat["feature_params_json"])
+    assert "static_toughness_mj_m3" not in p_up
+    assert p_up["recorded_interval_energy_mj_m3"] == pytest.approx(55.0)
+
+    # 1c-iv) 退化断裂前缀（从峰值起垂直跌零 ε=[0.02, 0.02, 0.04], σ=[100, 0, 5]）：
+    # 批次成功、保留 0.05 MJ/m^3 区间能量、省略 static_toughness_mj_m3
+    _, curve_deg_pre, _, _ = _run_curve(
+        backstep_metal_cfg,
+        "strain,stress\n0.02,100.0\n0.02,0.0\n0.04,5.0\n",
+        "degenerate_pre_fracture_prefix",
+    )
+    p_dp = json.loads(curve_deg_pre["feature_params_json"])
+    assert "static_toughness_mj_m3" not in p_dp
+    assert p_dp["recorded_interval_energy_mj_m3"] == pytest.approx(0.05)
+    assert p_dp["static_toughness_skip_reason"] == "degenerate_pre_fracture_loading_segment"
+
+    # 1c-v) 混合批次：全程反向卸载曲线 [0.02, 0.01, 0]/[100, 50, 0] 与正常曲线同批导入，
+    # 整批成功入库，正常曲线正常落盘，卸载曲线不写能量字段且标明 no_forward_loading_area
+    mix_sub = tmp_path / "mixed_batch_unload"
+    mix_in = mix_sub / "inputs"
+    mix_in.mkdir(parents=True)
+    mix_cfg = mix_sub / "cfg.yaml"
+    mix_db = mix_sub / "kb.db"
+    mix_cfg.write_text(yaml.safe_dump(backstep_metal_cfg), encoding="utf-8")
+    (mix_in / "normal.csv").write_text(
+        "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,0.0\n", encoding="utf-8"
+    )
+    (mix_in / "reverse_only.csv").write_text(
+        "strain,stress\n0.02,100.0\n0.01,50.0\n0.0,0.0\n", encoding="utf-8"
+    )
+    mix_res = runner.invoke(
+        app,
+        [
+            "ingest",
+            "curves",
+            "--config",
+            str(mix_cfg),
+            "--input-dir",
+            str(mix_in),
+            "--channels-dir",
+            str(mix_sub / "channels"),
+            "--db",
+            str(mix_db),
+        ],
+    )
+    assert mix_res.exit_code == 0, mix_res.output
+    with sqlite_session(mix_db, readonly=True) as conn:
+        by_file = {
+            r["source_file_rel"]: json.loads(r["feature_params_json"])
+            for r in conn.execute("SELECT source_file_rel, feature_params_json FROM curve_records")
+        }
+    assert set(by_file) == {"normal.csv", "reverse_only.csv"}
+    assert by_file["normal.csv"]["static_toughness_mj_m3"] == pytest.approx(1.5)
+    assert "static_toughness_mj_m3" not in by_file["reverse_only.csv"]
+    assert "recorded_interval_energy_mj_m3" not in by_file["reverse_only.csv"]
+    assert by_file["reverse_only.csv"]["static_toughness_skip_reason"] == "no_forward_loading_area"
 
     for sm, expected_ok in (
         ("dic_2d", True),
