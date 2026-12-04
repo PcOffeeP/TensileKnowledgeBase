@@ -2,43 +2,27 @@
 
 参考设计与边界见 [docs/DESIGN.md](DESIGN.md) 与 [AGENTS.md](../AGENTS.md)。
 
-## 当前整体状态总览（2026-12-02 核对）
+## 当前整体状态总览（2026-12-03 核对）
 
-- **代码主线进度**：7-PR 垂直切片已完成前 6 个 PR 及 1 次工作流零残留治理（**PR #1–#8 全部合入 `main`**）；剩余最后 1 个代码 PR——**PR-7（TKB-03b：联合查询与可复现答辩证据包）**。
-- **本机主库真实数据进度（`var/tensile_kb.db`，`tkb audit --strict` 14/14 通过）**：
-  - 实验域已入库：**8 个数据集 / 230 条 `experiment_records` / 188 组 `scalar_benchmarks`**（其中视觉 175 条 = 110 真实 + 65 Blender 合成；公开实测曲线 55 条 = 19 条 `zenodo.15462543` + 36 条 FRADDCO；`paired_self_test = 0`；标量表零串表）。
+- **代码主线进度**：7-PR 垂直切片**已全部完成**（Stage 0、PR-1 至 PR-7、零残留工作流治理及文档对齐），详见 [docs/REPRODUCIBILITY.md](REPRODUCIBILITY.md)。
+- **本机主库真实数据与归档进度（`var/tensile_kb.db`，`tkb audit --strict` 14/14 通过）**：
+  - 实验域已入库：**8 个数据集 / 230 条 `experiment_records` / 188 组 `scalar_benchmarks`**（其中视觉 175 条 = 110 真实 + 65 Blender 合成；公开实测曲线 55 条 = 19 条 `zenodo.15462543` + 36 条 FRADDCO；`paired_self_test = 0`；标量表零串表），并已通过 `tkb report export` 生成并归档全库合规证据包与 55 条实测曲线逐文件质检表至 [docs/results/summary.md](results/summary.md) / [docs/results/summary.json](results/summary.json)。
   - 自动复核标记：**73 条 `auto_flag`**（真实视觉 61 + 合成视觉 8 + 公开曲线拟合点不足 4），`human_verdict = 0`（待人工抽检裁决）。
-  - 知识域与图谱域：`knowledge_sources = 0`、`retrieval_chunks = 0`、`eval_runs = 0`、`kg_entities = 0`、`kg_assertions = 0`（代码基线均已合入，待真实语料归集、人工审核转正及可选 `--extra rag` / `--extra kg` 实测）。
+  - 知识域与图谱域：`knowledge_sources = 0`、`retrieval_chunks = 0`、`eval_runs = 0`、`kg_entities = 0`、`kg_assertions = 0`（代码基线均已就绪，待真实语料归集、人工审核转正及可选 `--extra rag` / `--extra kg` 实测）。
 
 ---
 
 ## 接下来（当前待办）
 
-### PR-7（TKB-03b）— 联合查询与可复现答辩证据包
+### 真实数据、人工审核与可选环境实测收口（跨 PR-2 至 PR-7 真实门禁）
 
-**状态：** 待处理（7-PR 代码主线最后 1 步）
-
-#### 目标
-打通“图谱一跳找线索 → 双路检索回查原文”联合查询，并导出合规可复现的答辩证据包。
-
-#### 下一步
-- [ ] 实现 `tkb kg query`（显式标注 `backend=neo4j|sqlite`，绝不静默降级）与 `tkb report export`（白名单输出至 `docs/results/`）。
-- [ ] 编写干净环境重建指南与覆盖标准、OA、实测曲线复核的端到端核查案例。
-
-#### 完成标准
-- [ ] `tkb audit --strict` 对全库与 `docs/results/` 全绿；干净环境按文档可复现全部展示案例。
-
----
-
-### 真实数据、人工审核与可选环境实测收口（跨 PR-3 至 PR-6 真实门禁）
-
-**状态：** 进行中（实验域原始数据已入库；知识域与图谱域待语料与人工核验）
+**状态：** 进行中（实验域原始数据已入库并导出首批证据包基线；知识域与图谱域待语料与人工核验）
 
 #### 待完成项
-- [ ] **复核与质检（PR-2 / PR-3 后续）**：对已入库的 175 条视觉基线（61 条真实 `auto_flag`）与 55 条公开实测曲线（4 条 `curve_insufficient_fit_points`）开展人工复核抽检（记录 `human_verdict`），并补齐实测曲线逐文件质检报告（当前尚未生成归档）。
+- [ ] **人工复核抽检（PR-2 / PR-3 后续）**：对已入库的 175 条视觉基线（61 条真实 `auto_flag`）与 55 条公开实测曲线（4 条 `curve_insufficient_fit_points`）开展人工复核抽检（记录 `human_verdict`），完成后重新运行 `tkb report export --output-dir docs/results --overwrite` 刷新证据包。
 - [ ] **标准转正与 OA 文献入库（PR-4 后续）**：人工核对 [data/standards/standards_seed.yaml](../data/standards/standards_seed.yaml) 9 条标准版本/年份并填写 `reviewer`/`reviewed_at` 转正；归集 40+ 篇 OA 论文 PDF（或通过 `config/sources.local.yaml` 的 `oa_papers_extra_dirs` 只读挂载），登记 DOI/许可清单，安装 `--extra rag` 后入库并抽检三线表切块质量。
 - [ ] **真实混合检索评测（PR-5 后续）**：编制 15~30 道人工黄金评测题，在真实转正标准 + 40+ 篇 OA 语料上运行真实 BGE-M3 `dense / bm25 / hybrid` 三路 `Recall@5` 评测并归档至 `docs/results/`。
-- [ ] **精品图谱审核与 Neo4j 容器实测（PR-6 后续）**：基于 [data/kg/kg_seed.example.yaml](../data/kg/kg_seed.example.yaml) 人工逐条核对转正首批 30~50 条精品三元组（终态扩至 150~200 条），安装 `--extra kg` 并启动本地 Docker `neo4j:5.26-community` 完成真实同步与撤销回收联测。
+- [ ] **精品图谱审核与 Neo4j 容器实测（PR-6 / PR-7 后续）**：基于 [data/kg/kg_seed.example.yaml](../data/kg/kg_seed.example.yaml) 人工逐条核对转正首批 30~50 条精品三元组（终态扩至 150~200 条），安装 `--extra kg` 并启动本地 Docker `neo4j:5.26-community` 完成真实同步、撤销回收与 `tkb kg query --backend neo4j` 联测，随后刷新 `docs/results/`。
 
 ---
 
@@ -104,7 +88,8 @@
 #### 完成标准
 - [x] 合成夹具在 `core-dev`（无 numpy/openpyxl）与 `curves-dev` 双环境下全绿；`crosshead`/`load_only`/标量零串表/人工裁决与 KG 引用保护/回滚零孤立文件验证通过。
 - [x] 本机主库完成 188 组标量与 55 条公开实测曲线入库且 `tkb audit --strict` 14/14 全绿。
-- [ ] 生成并归档实测曲线逐文件质检报告，并完成复核队列人工抽检裁决（当前尚未生成报告、`human_verdict = 0`）。
+- [x] 通过 `tkb report export` 生成并归档 55 条实测曲线逐文件质检明细至 `docs/results/summary.{json,md}`。
+- [ ] 完成复核队列人工抽检裁决（当前 `human_verdict = 0`）。
 
 ---
 
@@ -169,3 +154,22 @@
 #### 完成标准
 - [x] 离线单测与高保真有状态模拟驱动全绿（`tests/test_kg_and_neo4j.py` 43 项用例）：双层 `human_approved` 门禁生效、重复同步计数一致、撤销审核后命名空间内自动回收、零顶层 `neo4j` 依赖。
 - [ ] 真实人工转正三元组入库后，完成本地 Docker Neo4j 5.26 实测同步与撤销回收验证。
+
+---
+
+### PR-7（TKB-03b）— 联合查询、合规答辩证据包与干净环境重建指南
+
+**状态：** 代码与实验域证据包基线已完成（2026-12-03，`work/tkb-03b-joint-query-and-pack` 待合并）
+
+#### 目标
+打通“图谱一跳找线索 → 双路检索回查原文”联合查询，并导出合规可复现的答辩证据包与干净环境重建指南。
+
+#### 关键改动
+- [x] 实现 `kg/query.py` 与 `tkb kg query`（自然语言与别名边界匹配、图谱一跳线索驱动 `dense / bm25 / hybrid` 检索、`kg_sources_only` 过滤与逐命中断言溯源；显式标注 `backend=sqlite|neo4j`，Neo4j 端校验 `TKBSyncState.snapshot_sha256` 与托管图一致性，严禁静默降级）。
+- [x] 实现 `report.py` 与 `tkb report export`（单只读事务导出 `summary.json` + 表格化 `summary.md` 至白名单 `docs/results/` 或 `var/reports/`，覆盖 12 表统计、批次哈希、真/合复核隔离、实测曲线逐文件质检、标量隔离、知识源/索引/`Recall@5` 安全指标与双层审核图谱案例，写入前强制拦截私有路径与受限标准全文）。
+- [x] 编写锁版重建指南与三类端到端答辩核查案例 [docs/REPRODUCIBILITY.md](REPRODUCIBILITY.md)，并基于本机已入库实验域主库生成首批合规证据包 [docs/results/summary.md](results/summary.md) / [docs/results/summary.json](results/summary.json)。
+- [x] 新增 `tests/test_joint_query_and_report.py` 离线回归测试，覆盖两类后端、不静默降级反例、文件防覆盖/回滚与合规防泄漏门禁，以及标准、OA 三线表、实测曲线复核三类端到端案例。
+
+#### 完成标准
+- [x] `bash scripts/verify_worktree.sh` 全绿（零 `var/` 残留），`tkb audit --strict` 对全库与 `docs/results/` 全绿。
+- [ ] 知识域与图谱域真实语料人工转正后，重新运行 `tkb report export --output-dir docs/results --overwrite` 刷新终态答辩证据包。

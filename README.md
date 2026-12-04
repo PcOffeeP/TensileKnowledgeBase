@@ -6,8 +6,10 @@
 
 ## 当前进展概览
 
-- **代码主线（PR #1–#8 已合入 `main`）**：已完成 Stage 0 骨架与 PR 协作流（PR #1）、PR-1 底座加固与离线 CI（PR #2）、PR-2 视觉导入与人工复核（PR #3）、PR-3 标量隔离与公开曲线特征引擎（PR #4）、PR-4 标准摘要与 OA 论文切块（PR #5）、PR-5 双路混合检索与源级 `Recall@5` 评测（PR #6）、工作树零残留自检治理（PR #7）以及 PR-6 五类实体图谱与 Neo4j 5.26 幂等回收同步（PR #8）；剩余最后 1 个代码里程碑 **PR-7**（`tkb kg query` 联合查询与 `tkb report export` 答辩证据包）。
-- **本机主库真实数据进度**：`var/tensile_kb.db` 已完成实验域真实数据入库——视觉基线 **175 条**（110 真实 + 65 Blender 合成）、工艺标量表 **188 组**（`zenodo.16815549`，严格隔离在 `scalar_benchmarks`）、公开实测曲线 **55 条**（19 条 `zenodo.15462543` + 36 条 FRADDCO），累计 73 条 `auto_flag`、`paired_self_test = 0`、`human_verdict = 0`，`tkb audit --strict` 14/14 通过；知识域与图谱域（9 条标准人工转正、40+ 篇 OA 论文归集入库、15–30 题真实 BGE-M3 评测与 30–50→150–200 条精品三元组审核）待语料与人工核验收口。
+- **代码主线（7-PR 垂直路线已全部完成）**：已完成 Stage 0 骨架与 PR 协作流（PR #1）、PR-1 底座加固与离线 CI（PR #2）、PR-2 视觉导入与人工复核（PR #3）、PR-3 标量隔离与公开曲线特征引擎（PR #4）、PR-4 标准摘要与 OA 论文切块（PR #5）、PR-5 双路混合检索与源级 `Recall@5` 评测（PR #6）、工作树零残留自检治理（PR #7）、PR-6 五类实体图谱与 Neo4j 5.26 幂等回收同步（PR #8）、文档口径对齐（PR #9）以及 **PR-7 联合查询（`tkb kg query`）、合规答辩证据包（`tkb report export`）与干净环境重建指南**。
+- **本机主库真实数据与归档进度**：`var/tensile_kb.db` 已完成实验域真实数据入库——视觉基线 **175 条**（110 真实 + 65 Blender 合成）、工艺标量表 **188 组**（`zenodo.16815549`，严格隔离在 `scalar_benchmarks`）、公开实测曲线 **55 条**（19 条 `zenodo.15462543` + 36 条 FRADDCO），累计 73 条 `auto_flag`、`paired_self_test = 0`、`human_verdict = 0`，并已通过 `tkb report export` 导出实验域合规证据包与 55 条曲线逐文件质检基线至 **[docs/results/summary.md](docs/results/summary.md)**（`tkb audit --strict` 14/14 通过）；知识域与图谱域（9 条标准人工转正、40+ 篇 OA 论文归集入库、15–30 题真实 BGE-M3 评测与 30–50→150–200 条精品三元组审核）待语料与人工核验收口。
+
+干净环境重建步骤与三类端到端核查案例见 **[docs/REPRODUCIBILITY.md](docs/REPRODUCIBILITY.md)**。
 
 ---
 
@@ -27,16 +29,19 @@ TensileKnowledgeBase/
 │   └── raw/                       # 本地原始公开曲线与 OA 论文缓存目录（已被 Git 忽略）
 ├── docs/
 │   ├── DESIGN.md                  # 整体架构设计方案、表结构契约与实施路线
-│   └── TODO.md                    # 阶段任务台账
+│   ├── REPRODUCIBILITY.md         # 锁定版本的干净环境重建指南与三类端到端核查案例
+│   ├── TODO.md                    # 阶段任务台账
+│   └── results/                   # `tkb report export` 导出的合规答辩证据包（summary.json / summary.md）
 ├── src/tensile_kb/
-│   ├── cli.py                     # `tkb` 命令行入口 (init-db / doctor / schema-info / audit / ingest / review / index / search / eval / kg)
+│   ├── cli.py                     # `tkb` 命令行入口 (init-db / doctor / schema-info / audit / ingest / review / index / search / eval / kg / report)
 │   ├── audit.py                   # 只读全库不变量与 docs/results 合规审计器
+│   ├── report.py                  # 合规答辩证据包导出器（原子落盘、防私有路径与受限全文门禁）
 │   ├── review.py                  # 只读复核队列查询（隔离合成样本）与人工裁决追加写入
 │   ├── config.py                  # 配置、外部只读源与产物写路径白名单守卫
 │   ├── datasets/                  # 声明式标量/曲线数据集配置契约与 CSV/XLSX 只读读取器
 │   ├── curves/                    # 曲线通道单位归一化、原子落盘与描述性特征提取引擎
 │   ├── knowledge/                 # 标准摘要与 OA 论文许可门禁导入、章节/三线表切块器（惰性加载 PyMuPDF）
-│   ├── kg/                        # 契约、SQLite 审核投影、Neo4j 同步
+│   ├── kg/                        # 契约、SQLite 审核投影、Neo4j 同步与图谱-检索联合查询 (query.py)
 │   ├── retrieval/                 # 术语保护 BM25 + Chroma/BGE-M3 双路检索、RRF 融合、原子 generation 索引与源级 Recall@5 评测
 │   ├── ingest/
 │   │   ├── dataset_batch.py       # 数据集与导入批次事务登记辅助
@@ -62,6 +67,7 @@ TensileKnowledgeBase/
 │   ├── test_sources_and_chunking.py
 │   ├── test_hybrid_rag_and_eval.py
 │   ├── test_kg_and_neo4j.py
+│   ├── test_joint_query_and_report.py
 │   └── test_pr_workflow.py
 └── var/                           # 运行时主库 (tensile_kb.db) 与可重建索引目录（已被 Git 忽略）
 ```
@@ -99,6 +105,10 @@ uv run tkb ingest standards --include-draft
 uv run tkb kg import --file data/kg/kg_seed.example.yaml
 uv run tkb kg expand "GB/T 228.1" --json
 uv run tkb kg sync-neo4j --dry-run --json
+# 人工审核转正并构建索引后，可执行图谱-检索联合查询（显式指定 backend，绝不静默降级）
+# uv run tkb kg query "GB/T 228.1 夹持根部断裂" --backend sqlite --json
+# 导出合规答辩证据包至 docs/results/（完整重建步骤与三类核查案例见 docs/REPRODUCIBILITY.md）
+# uv run tkb report export --output-dir docs/results --overwrite
 # 可选：启动本地容器后执行真实投影（生产环境请另设密码）
 docker compose up -d neo4j
 uv run --extra kg tkb kg sync-neo4j --namespace kg_demo

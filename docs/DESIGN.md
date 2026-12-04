@@ -1,7 +1,7 @@
 # TensileKnowledgeBase 整体设计方案与实施蓝图
 
-**版本：** `v1.1.0`（PR-1–PR-6 代码基线已合入，实验域真实数据已落库）
-**状态：** 已合并 Stage 0、PR-1 至 PR-6 与工作树零残留治理（PR #1–#8）；本机主库已完成 175 条视觉基线、188 组标量表与 55 条公开实测曲线验收导入；代码主线剩余 **PR-7（联合查询与答辩证据包）**，知识域/图谱域真实语料转正与人工复核待后续收口。
+**版本：** `v1.2.0`（7-PR 代码主线全部落地，实验域真实数据与首批证据包已落盘）
+**状态：** 已完成 Stage 0、PR-1 至 PR-7 与工作树零残留治理；本机主库已完成 175 条视觉基线、188 组标量表与 55 条公开实测曲线验收导入并导出合规证据包至 `docs/results/`；知识域/图谱域真实语料人工转正、复核抽检与可选环境实测待后续收口。
 **仓库位置：** `TensileKnowledgeBase`（独立 Git / `uv` 项目）
 
 ---
@@ -160,7 +160,7 @@ flowchart TD
 | **PR-5（双路检索与评测）**<br>`work/tkb-02b-hybrid-rag-eval` | **代码已合并**（PR #6，2026-11-30；待真实语料与 BGE-M3 评测） | Chroma (BGE-M3) + 术语保护 BM25 + RRF ($k=60$) + generation manifest 原子切换 + 15~30 题源级 `Recall@5` 评测与 `docs/results/` 导出。 | 离线单测用轻量 mock 向量全绿；40+ OA 真实语料输出可精确复算分子/分母的三路 `Recall@5` 对照表。 |
 | **工程治理（零残留自检）**<br>`work/workflow-clean-worktree` | **已完成**（PR #7，2026-11-30） | 新增 `scripts/verify_worktree.sh`（临时目录 `TKB_DB_PATH` 自检零残留）并升级 `scripts/sync_and_clean.sh` 仅安全放行 0 业务行空壳 DB。 | `tests/test_pr_workflow.py` 12 项回归全绿；任务 worktree 自检后保持零 `var/` 残留。 |
 | **PR-6（图谱与 Neo4j 回收同步）**<br>`work/tkb-03a-kg-and-neo4j` | **代码已合并**（PR #8，2026-12-02；待三元组审核与 Docker Neo4j 联测） | 规范谓词/别名/qualifier 契约、双层 `human_approved` 离线一跳查询（`tkb kg expand`）与 `tkb kg sync-neo4j` 幂等同步（含撤销审核后回收与并发 epoch 锁）；先 30~50 条精品打通，后扩至 150~200 条。 | 重复同步前后计数一致；未审断言或引用草稿来源断言为 0；撤销审核后 Neo4j 同步清理；`compose.yaml` 锁定 `neo4j:5.26-community`。 |
-| **PR-7（联合查询与答辩证据包）**<br>`work/tkb-03b-joint-query-and-pack` | **待处理** | 图谱扩展 + 双路检索联合查询（`tkb kg query`，显式标注 `backend=neo4j\|sqlite`）、`tkb report export`、锁版重建指南与端到端答辩核查案例。 | 干净环境按文档可复现；`tkb audit --strict` 对 `docs/results/` 静态合规全绿；覆盖标准、OA 与实测曲线复核案例。 |
+| **PR-7（联合查询与答辩证据包）**<br>`work/tkb-03b-joint-query-and-pack` | **已完成**（代码、实验域证据包基线与重建指南已落地） | 图谱扩展 + 双路检索联合查询（`tkb kg query`，显式标注 `backend=neo4j\|sqlite`，Neo4j 校验同步快照防静默降级）、`tkb report export`（合规导出至 `docs/results/`）、锁版重建指南 `docs/REPRODUCIBILITY.md` 与三类端到端核查案例。 | 干净环境按文档可复现；`tkb audit --strict` 对全库与 `docs/results/` 静态合规全绿；三类端到端案例离线回归通过。 |
 
 ---
 

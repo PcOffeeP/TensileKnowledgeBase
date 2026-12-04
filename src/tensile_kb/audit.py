@@ -60,13 +60,74 @@ _QUERIES = {
 
 
 _PRIVATE_PATH_RE = re.compile(r"/Users/|/home/|[A-Za-z]:[/\\]+Users[/\\]+", re.IGNORECASE)
+_PUBLIC_URL_RE = re.compile(
+    r"(?:https?://(?:[^\s\"'`<>|，；。！？、：()（）]|[(（](?!/|[^)）]*[：:=])[^)）\s\"'`<>|，；。！？、=]*[)）])+|"
+    r"external://[A-Za-z0-9][A-Za-z0-9._-]{0,63})",
+    re.IGNORECASE,
+)
+_FILE_URI_RE = re.compile(r"(?<![A-Za-z0-9])file:/", re.IGNORECASE)
+_WINDOWS_ABS_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[/\\]|\\\\[^\s/\\\"'`<>|]+\\")
+_TOKEN_SPLIT_RE = re.compile(r"[\s\"'`<>|,:;，；。！？、：=]+")
+_POSIX_SEG = r"[^\s/\"'`<>|,:;，；。！？()（）\[\]{}]+"
+_LEFT_BOUNDARY_ABS_MULTI_RE = re.compile(
+    rf"(?:^|[\s\"'`<>|,:;，；。！？、：=（(\[\{{])/(?:{_POSIX_SEG}/)+{_POSIX_SEG}"
+)
+_CJK_LEADIN_ABS_MULTI_RE = re.compile(
+    rf"(?:(?:文件|副本|路径|地址|许可证|许可|协议)[在于见]"
+    rf"|位于|保存在|存放在|见于"
+    rf"|(?:^|[\s\"'`<>|,:;，；。！？、：=（(\[\{{])(?:详见|参见|请见))"
+    rf"/(?:{_POSIX_SEG}/)+{_POSIX_SEG}"
+)
+_POSIX_ABS_ROOT_RE = re.compile(
+    r"^/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private|data|srv|usr|bin|sbin|lib|proc|sys)(?:/|$)",
+    re.IGNORECASE,
+)
+_INLINE_OS_ROOT_RE = re.compile(
+    r"(?<![A-Za-z0-9._/-])/(?:Users|home|mnt|tmp|var|etc|opt|root|Volumes|private|proc|sys)/",
+    re.IGNORECASE,
+)
 _FULLTEXT_TRUE_RE = re.compile(r"""["']?fulltext_allowed["']?\s*:\s*(true|1)\b""", re.IGNORECASE)
 _FENCED_BLOCK_RE = re.compile(r"```([^\n`]*)\n(.*?)```", re.DOTALL)
 
 
+def _strip_outer_wrappers(token: str) -> str:
+    pairs = (("(", ")"), ("（", "）"), ("[", "]"), ("{", "}"))
+    changed = True
+    while changed and len(token) >= 2:
+        changed = False
+        for left, right in pairs:
+            if token.startswith(left) and token.endswith(right):
+                token = token[1:-1]
+                changed = True
+    return token.lstrip("（([{")
+
+
+def _string_has_local_or_private_path(text: str) -> bool:
+    if _PRIVATE_PATH_RE.search(text) is not None or _FILE_URI_RE.search(text) is not None:
+        return True
+    scrubbed = _PUBLIC_URL_RE.sub(" ", text)
+    if (
+        _WINDOWS_ABS_RE.search(scrubbed) is not None
+        or _LEFT_BOUNDARY_ABS_MULTI_RE.search(scrubbed) is not None
+        or _CJK_LEADIN_ABS_MULTI_RE.search(scrubbed) is not None
+    ):
+        return True
+    for raw_token in _TOKEN_SPLIT_RE.split(scrubbed):
+        if not raw_token or "/" not in raw_token:
+            continue
+        token = _strip_outer_wrappers(raw_token)
+        if token.startswith("/"):
+            parts = [p for p in token.split("/") if p]
+            if len(parts) >= 2 or _POSIX_ABS_ROOT_RE.match(token) is not None:
+                return True
+        elif _INLINE_OS_ROOT_RE.search(token) is not None:
+            return True
+    return False
+
+
 def _has_private_path(value, _seen: set[int] | None = None) -> bool:
     if isinstance(value, str):
-        return _PRIVATE_PATH_RE.search(value) is not None
+        return _string_has_local_or_private_path(value)
     if isinstance(value, (dict, list)):
         seen = set() if _seen is None else _seen
         obj_id = id(value)
@@ -177,7 +238,7 @@ def _scan_results(directory: Path, unreadable: list[str]) -> AuditCheck:
         ext = path.suffix.lower()
         if ext not in {".md", ".json", ".yaml", ".yml", ".csv", ".txt"}:
             continue
-        private = _PRIVATE_PATH_RE.search(content) is not None
+        private = _string_has_local_or_private_path(content)
         if ext in {".json", ".yaml", ".yml", ".csv"}:
             try:
                 if ext == ".json":
@@ -197,6 +258,31 @@ def _scan_results(directory: Path, unreadable: list[str]) -> AuditCheck:
     return AuditCheck("results_dir_compliance", not violations, ", ".join(violations))
 
 
+def database_checks(conn):
+    checks = []
+    try:
+        scripts = migration_scripts()
+        checks.append(
+            AuditCheck(
+                "schema_migrations_valid", verify_history(conn, scripts) == len(scripts)
+            )
+        )
+    except (RuntimeError, sqlite3.Error) as exc:
+        checks.append(AuditCheck("schema_migrations_valid", False, str(exc)))
+    try:
+        fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
+        detail = ", ".join(f"{r[0]}->{r[2]}" for r in fk_rows[:5])
+        checks.append(AuditCheck("foreign_key_integrity", not fk_rows, detail))
+    except sqlite3.Error as exc:
+        checks.append(AuditCheck("foreign_key_integrity", False, str(exc)))
+    for name, query in _QUERIES.items():
+        try:
+            checks.append(AuditCheck(name, conn.execute(query).fetchone() is None))
+        except sqlite3.Error as exc:
+            checks.append(AuditCheck(name, False, str(exc)))
+    return checks
+
+
 def run_audit(
     db_path: Path, project_root: Path | None = None, *, results_dir: Path | None = None
 ) -> AuditReport:
@@ -205,26 +291,7 @@ def run_audit(
         try:
             with sqlite_session(db_path, readonly=True) as conn:
                 conn.execute("BEGIN")
-                try:
-                    scripts = migration_scripts()
-                    checks.append(
-                        AuditCheck(
-                            "schema_migrations_valid", verify_history(conn, scripts) == len(scripts)
-                        )
-                    )
-                except (RuntimeError, sqlite3.Error) as exc:
-                    checks.append(AuditCheck("schema_migrations_valid", False, str(exc)))
-                try:
-                    fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
-                    detail = ", ".join(f"{r[0]}->{r[2]}" for r in fk_rows[:5])
-                    checks.append(AuditCheck("foreign_key_integrity", not fk_rows, detail))
-                except sqlite3.Error as exc:
-                    checks.append(AuditCheck("foreign_key_integrity", False, str(exc)))
-                for name, query in _QUERIES.items():
-                    try:
-                        checks.append(AuditCheck(name, conn.execute(query).fetchone() is None))
-                    except sqlite3.Error as exc:
-                        checks.append(AuditCheck(name, False, str(exc)))
+                checks.extend(database_checks(conn))
         except (RuntimeError, sqlite3.Error, OSError) as exc:
             checks.append(AuditCheck("database_readable", False, str(exc)))
     unreadable = []
