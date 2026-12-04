@@ -211,12 +211,23 @@ def test_rule3_static_toughness_computation_ringing_and_contract_bounds() -> Non
 
     # 同应变断裂后零载尾段：ε=[0, 0.02, 0.02, 0.10], σ=[0, 100, 0, 0] 精确面积为 1.0（绝非 5.0）
     drop_res = compute_engineering_static_toughness([0.0, 0.02, 0.02, 0.10], [0.0, 100.0, 0.0, 0.0])
+    assert drop_res.fracture_drop_observed is True
     assert drop_res.toughness_mj_m3 == pytest.approx(1.0)
+    assert drop_res.recorded_interval_energy_mj_m3 == pytest.approx(1.0)
 
-    # 卸载后以不同应力重返前沿：ε=[0, 0.02, 0.01, 0.03], σ=[0, 100, 20, 80]
+    # 卸载后以不同应力重返前沿但尚未断裂：ε=[0, 0.02, 0.01, 0.03], σ=[0, 100, 20, 80]
     # 前段 [0, 0.02] 面积 1.0；重载段在 x=0.02 处插值应力为 50，[0.02, 0.03] 面积 0.5*(50+80)*0.01=0.65
     unload_res = compute_engineering_static_toughness([0.0, 0.02, 0.01, 0.03], [0.0, 100.0, 20.0, 80.0])
-    assert unload_res.toughness_mj_m3 == pytest.approx(1.65)
+    assert unload_res.fracture_drop_observed is False
+    assert unload_res.toughness_mj_m3 is None
+    assert unload_res.recorded_interval_energy_mj_m3 == pytest.approx(1.65)
+
+    # 在同一卸载-重载曲线尾部追加断裂跌零 (0.035, 0.0) 后，确认断裂并写入静力韧度
+    unload_frac = compute_engineering_static_toughness(
+        [0.0, 0.02, 0.01, 0.03, 0.035], [0.0, 100.0, 20.0, 80.0, 0.0]
+    )
+    assert unload_frac.fracture_drop_observed is True
+    assert unload_frac.toughness_mj_m3 == pytest.approx(1.65 + 0.5 * 80.0 * 0.005)
 
     # 异常越界：U_T <= 0 或 U_T > R_m * delta_eps * (1 + 1e-6) 被明确捕获
     with pytest.raises(ValueError, match="规则 3"):
@@ -332,17 +343,51 @@ def test_rule4_pre_necking_true_stress_strain_conversion_guard() -> None:
     strains = [0.0, 0.02, 0.05, 0.10]
     stresses = [0.0, 220.0, 340.0, 420.0]
 
-    # 致密金属 + engineering + epsilon <= epsilon_peak 精确换算
-    res = convert_engineering_to_true_pre_necking(
-        strains,
-        stresses,
+    # 致密金属 + engineering + 纯标距（extensometer / dic_2d）+ epsilon <= epsilon_peak 精确换算
+    for gauge_method in ("extensometer", "dic_2d"):
+        res = convert_engineering_to_true_pre_necking(
+            strains,
+            stresses,
+            stress_convention="engineering",
+            material_class="金属",
+            strain_method=gauge_method,
+        )
+        assert res.peak_index == 3
+        assert res.peak_strain == pytest.approx(0.10)
+        assert res.true_strain == pytest.approx([math.log(1.0 + e) for e in strains])
+        assert res.true_stress_mpa == pytest.approx([s * (1.0 + e) for e, s in zip(strains, stresses)])
+
+    # 非标距应变来源（crosshead_displacement / unknown / mixed）稳定拒绝
+    for non_gauge in ("crosshead_displacement", "unknown", "mixed"):
+        with pytest.raises(ValueError, match="纯标距应变"):
+            convert_engineering_to_true_pre_necking(
+                strains,
+                stresses,
+                stress_convention="engineering",
+                material_class="金属",
+                strain_method=non_gauge,
+            )
+
+    # 双通道（load_n + stress_mpa）峰位不一致：载荷在 0.10 达峰、应力在 0.15 达峰 -> 拒绝越过载荷峰
+    with pytest.raises(ValueError, match="颈缩起始点"):
+        convert_engineering_to_true_pre_necking(
+            [0.0, 0.10, 0.15],
+            [0.0, 100.0, 105.0],
+            stress_convention="engineering",
+            material_class="金属",
+            strain_method="extensometer",
+            loads_n=[0.0, 1000.0, 900.0],
+        )
+    # 峰位一致或截取至载荷峰前缀 [0, 0.10] 时通过
+    dual_ok = convert_engineering_to_true_pre_necking(
+        [0.0, 0.10],
+        [0.0, 100.0],
         stress_convention="engineering",
         material_class="金属",
+        strain_method="extensometer",
+        loads_n=[0.0, 1000.0],
     )
-    assert res.peak_index == 3
-    assert res.peak_strain == pytest.approx(0.10)
-    assert res.true_strain == pytest.approx([math.log(1.0 + e) for e in strains])
-    assert res.true_stress_mpa == pytest.approx([s * (1.0 + e) for e, s in zip(strains, stresses)])
+    assert dual_ok.peak_strain == pytest.approx(0.10)
 
     # 越过最大力点（颈缩段）稳定拒绝
     post_neck_strains = [0.0, 0.02, 0.05, 0.10, 0.14]
@@ -508,7 +553,7 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
             ]
         return db, curve, exp, flags
 
-    # 1) 金属正常曲线（退火纯铜：E=115000 MPa, sigma_y~46 MPa, ratio~4e-4）-> 0 flag 且可换算真应力
+    # 1) 金属正常断裂曲线（退火纯铜：E=115000 MPa, sigma_y~46 MPa, ratio~4e-4，尾部跌零断裂）-> 0 flag、写静力韧度且可换算真应力
     metal_cfg = yaml.safe_load(METAL_CFG.read_bytes())
     metal_cfg["extraction"]["strain_range"] = [0.0001, 0.0003]
     copper_csv = (
@@ -522,6 +567,7 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
         "0.05000,150.0\n"
         "0.15000,210.0\n"
         "0.20000,160.0\n"
+        "0.22000,0.0\n"
     )
     db_cu, curve_cu, exp_cu, flags_cu = _run_curve(metal_cfg, copper_csv, "copper")
     params_cu = json.loads(curve_cu["feature_params_json"])
@@ -530,8 +576,8 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     assert params_cu["true_stress_conversion_pre_necking_end_index"] == 7
     assert params_cu["true_stress_conversion_max_strain"] == pytest.approx(0.15)
     # 含峰后点的全曲线被换算器拒绝，按记录的前缀边界切片后可精确换算
-    cu_eps = [0.00010, 0.00015, 0.00020, 0.00025, 0.00030, 0.00240, 0.05000, 0.15000, 0.20000]
-    cu_sig = [11.5, 17.25, 23.0, 28.75, 34.5, 46.0, 150.0, 210.0, 160.0]
+    cu_eps = [0.00010, 0.00015, 0.00020, 0.00025, 0.00030, 0.00240, 0.05000, 0.15000, 0.20000, 0.22000]
+    cu_sig = [11.5, 17.25, 23.0, 28.75, 34.5, 46.0, 150.0, 210.0, 160.0, 0.0]
     with pytest.raises(ValueError, match="颈缩起始点"):
         convert_engineering_to_true_pre_necking(
             cu_eps, cu_sig, stress_convention="engineering", material_class="金属"
@@ -544,6 +590,7 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
         material_class="金属",
     )
     assert cu_prefix.peak_strain == pytest.approx(0.15)
+    assert params_cu["static_toughness_fracture_drop_observed"] is True
     assert params_cu["static_toughness_mj_m3"] > 0
     assert params_cu["yield_to_modulus_status"] == "ok"
     assert params_cu["yield_to_modulus_stress_source"] == "offset_yield_02_mpa"
@@ -567,14 +614,62 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
             [0.0, 0.08, 0.05], [0.0, 100.0, 110.0], stress_convention="engineering", material_class="金属"
         )
 
-    # 1c) 纯预颈缩金属曲线：标记 eligible_full_curve_pre_necking 且全序列直接换算成功
-    _, curve_pre, _, _ = _run_curve(
-        backstep_metal_cfg, "strain,stress\n0.0,0.0\n0.02,220.0\n0.05,340.0\n0.10,420.0\n", "metal_pre_only"
-    )
+    # 1c) 纯预颈缩截断金属曲线（仍在上升未拉断）：
+    # - 标记 eligible_full_curve_pre_necking（dic_2d / extensometer 通过；crosshead/unknown/mixed 拒绝）
+    # - 绝不写 static_toughness_mj_m3，仅记 recorded_interval_energy_mj_m3
+    pre_csv = "strain,stress\n0.0,0.0\n0.02,220.0\n0.05,340.0\n0.10,420.0\n"
+    _, curve_pre, _, _ = _run_curve(backstep_metal_cfg, pre_csv, "metal_pre_only")
     params_pre = json.loads(curve_pre["feature_params_json"])
     assert params_pre["true_stress_conversion_eligible"] is True
     assert params_pre["true_stress_conversion_reason"] == "eligible_full_curve_pre_necking"
     assert params_pre["true_stress_conversion_pre_necking_end_index"] == 3
+    assert "static_toughness_mj_m3" not in params_pre
+    assert params_pre["static_toughness_fracture_drop_observed"] is False
+    assert params_pre["static_toughness_skip_reason"] == "no_fracture_drop_evidence"
+    assert params_pre["recorded_interval_energy_mj_m3"] == pytest.approx(29.6)
+
+    for sm, expected_ok in (
+        ("dic_2d", True),
+        ("extensometer", True),
+        ("crosshead_displacement", False),
+        ("unknown", False),
+        ("mixed", False),
+    ):
+        sm_cfg = yaml.safe_load(METAL_CFG.read_bytes())
+        sm_cfg["strain_method"] = sm
+        sm_cfg["extraction"]["strain_range"] = None
+        _, c_sm, _, _ = _run_curve(sm_cfg, pre_csv, f"metal_sm_{sm}")
+        p_sm = json.loads(c_sm["feature_params_json"])
+        assert p_sm["true_stress_conversion_eligible"] is expected_ok
+
+    # 1d) 双通道（load_n + stress_mpa）：峰位不一致时以最大力点收紧前缀边界；峰位一致时全段适用
+    dual_cfg = yaml.safe_load(METAL_CFG.read_bytes())
+    dual_cfg["extraction"]["strain_range"] = None
+    dual_cfg["columns"] = {
+        "strain": {"source_column": "strain", "unit": "ratio"},
+        "load_n": {"source_column": "load", "unit": "N"},
+        "stress_mpa": {"source_column": "stress", "unit": "MPa"},
+    }
+    _, c_dual_mis, _, _ = _run_curve(
+        dual_cfg,
+        "strain,load,stress\n0.0,0,0\n0.10,1000,100\n0.15,900,105\n",
+        "metal_dual_mismatch",
+    )
+    p_dm = json.loads(c_dual_mis["feature_params_json"])
+    assert p_dm["true_stress_conversion_eligible"] is True
+    assert p_dm["true_stress_conversion_reason"] == "eligible_pre_necking_prefix_up_to_peak_index"
+    assert p_dm["true_stress_conversion_pre_necking_end_index"] == 1
+    assert p_dm["true_stress_conversion_max_strain"] == pytest.approx(0.10)
+
+    _, c_dual_ok, _, _ = _run_curve(
+        dual_cfg,
+        "strain,load,stress\n0.0,0,0\n0.10,1000,100\n",
+        "metal_dual_aligned",
+    )
+    p_da = json.loads(c_dual_ok["feature_params_json"])
+    assert p_da["true_stress_conversion_eligible"] is True
+    assert p_da["true_stress_conversion_reason"] == "eligible_full_curve_pre_necking"
+    assert p_da["true_stress_conversion_pre_necking_end_index"] == 1
 
     # 2) 曲线侧存在真实 0.2% 偏置屈服点的高危单位错位（百分数应变误当小数导入，ratio > 0.5）
     # -> 写入 auto_flag (绝不阻断入库、绝不写 human_verdict) 且 auto_review_status='review_required'
@@ -983,12 +1078,13 @@ def test_v1_to_v2_upgrade_recomputes_replaces_stale_auto_flags_and_preserves_hum
     db = tmp_path / "upgrade.db"
     cfg_path = tmp_path / "peek.yaml"
     cfg_path.write_bytes(PEEK_CFG.read_bytes())
-    (inputs / "s1.csv").write_text(
+    fractured_curve = (
         "strain,stress\n"
         "0.0005,1.75\n0.0010,3.50\n0.0015,5.25\n0.0020,7.00\n0.0025,8.75\n"
-        "0.0300,98.0\n0.0600,72.0\n",
-        encoding="utf-8",
+        "0.0300,98.0\n0.0600,72.0\n0.0700,0.0\n"
     )
+    (inputs / "s1.csv").write_text(fractured_curve, encoding="utf-8")
+    (inputs / "s2.csv").write_text(fractured_curve, encoding="utf-8")
     args = [
         "ingest",
         "curves",
@@ -1001,16 +1097,17 @@ def test_v1_to_v2_upgrade_recomputes_replaces_stale_auto_flags_and_preserves_hum
         "--db",
         str(db),
     ]
-    # 首次以 v2 导入并模拟将其降级为历史 v1 批次状态 + 写入历史 v1 过期 auto_flag 与人工结论
+    # 首次以 v2 导入并模拟将其降级为历史 v1 批次状态 + 写入旧标旗、独立标旗与人工结论
     first = json.loads(runner.invoke(app, args).output)
     assert not first["skipped_noop"]
-    rid = "zenodo.15462543::s1.csv"
+    rid1 = "zenodo.15462543::s1.csv"
+    rid2 = "zenodo.15462543::s2.csv"
     runner.invoke(
         app,
         [
             "review",
             "decide",
-            rid,
+            rid1,
             "--verdict",
             "valid",
             "--reviewer",
@@ -1031,27 +1128,42 @@ def test_v1_to_v2_upgrade_recomputes_replaces_stale_auto_flags_and_preserves_hum
             INSERT INTO validity_reviews(
                 review_id, record_id, entry_kind, flag_code, rule_version, rationale
             ) VALUES
-                ('old_v1_flag', ?, 'auto_flag', 'curve_low_linear_r2', 'curve_rules_v1', 'stale v1'),
-                ('other_ext_flag', ?, 'auto_flag', 'external_check', 'curve-rules-v1', 'independent rule')
+                ('old_v1_flag_1', ?, 'auto_flag', 'curve_low_linear_r2', 'curve_rules_v1', 'stale v1'),
+                ('other_ext_flag_1', ?, 'auto_flag', 'external_check', 'curve-rules-v1', 'independent rule'),
+                ('old_v1_flag_2', ?, 'auto_flag', 'curve_low_linear_r2', 'curve_rules_v1', 'stale v1 only')
             """,
-            (rid, rid),
+            (rid1, rid1, rid2),
         )
+        conn.execute("UPDATE experiment_records SET auto_review_status='review_required'")
 
-    # 原样重跑：触发重算（非 no-op），仅清理白名单中的旧 curve_rules_v1，保留相似命名的独立标旗与人工裁决
+    # 原样重跑：触发重算（非 no-op），仅清理白名单中的旧 curve_rules_v1；
+    # s1 保留独立标旗 -> 必须维持 review_required 且出现在默认 tkb review list 中；
+    # s2 仅含被淘汰的 curve_rules_v1 -> 清理后转为 pass_preliminary。
     upgraded = json.loads(runner.invoke(app, args).output)
     assert not upgraded["skipped_noop"]
     with sqlite_session(db, readonly=True) as conn:
-        curve = conn.execute("SELECT extractor_version, feature_params_json FROM curve_records").fetchone()
-        assert curve["extractor_version"] == "curve_extract_v2"
-        assert "static_toughness_mj_m3" in json.loads(curve["feature_params_json"])
-        reviews = conn.execute(
+        c1 = conn.execute(
+            "SELECT extractor_version, feature_params_json FROM curve_records WHERE record_id=?",
+            (rid1,),
+        ).fetchone()
+        assert c1["extractor_version"] == "curve_extract_v2"
+        assert "static_toughness_mj_m3" in json.loads(c1["feature_params_json"])
+        statuses = dict(
+            conn.execute("SELECT record_id, auto_review_status FROM experiment_records").fetchall()
+        )
+        assert statuses[rid1] == "review_required"
+        assert statuses[rid2] == "pass_preliminary"
+        reviews_1 = conn.execute(
             "SELECT review_id, entry_kind, flag_code, rule_version, human_verdict "
-            "FROM validity_reviews ORDER BY review_id"
+            "FROM validity_reviews WHERE record_id=? ORDER BY review_id",
+            (rid1,),
         ).fetchall()
-        assert {(r["entry_kind"], r["rule_version"], r["human_verdict"]) for r in reviews} == {
+        assert {(r["entry_kind"], r["rule_version"], r["human_verdict"]) for r in reviews_1} == {
             ("auto_flag", "curve-rules-v1", None),
             ("human_verdict", None, "valid"),
         }
+    review_queue = json.loads(runner.invoke(app, ["review", "list", "--db", str(db), "--json"]).output)
+    assert [r["record_id"] for r in review_queue["records"]] == [rid1]
 
     # 再次原样重跑（v2 -> v2）：命中 no-op
     again = json.loads(runner.invoke(app, args).output)
@@ -1085,3 +1197,149 @@ def test_v1_to_v2_upgrade_recomputes_replaces_stale_auto_flags_and_preserves_hum
         conn.execute("UPDATE ingest_batches SET importer_version='scalar_table_v1'")
     assert not json.loads(runner.invoke(app, sc_args).output)["skipped_noop"]
     assert json.loads(runner.invoke(app, sc_args).output)["skipped_noop"]
+
+
+@pytest.mark.curves
+def test_v1_to_v2_upgrade_protects_approved_kg_assertion_until_explicit_opt_in(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("numpy")
+    from tensile_kb.kg.store import fetch_approved_kg_snapshot, import_kg_snapshot
+    from tensile_kb.review import compute_experiment_evidence_sha256
+
+    runner = CliRunner()
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    db = tmp_path / "kg_upgrade.db"
+    cfg_path = tmp_path / "peek.yaml"
+    cfg_path.write_bytes(PEEK_CFG.read_bytes())
+    (inputs / "k1.csv").write_text(
+        "strain,stress\n"
+        "0.0005,1.75\n0.0010,3.50\n0.0015,5.25\n0.0020,7.00\n0.0025,8.75\n"
+        "0.0300,98.0\n0.0600,72.0\n0.0700,0.0\n",
+        encoding="utf-8",
+    )
+    args = [
+        "ingest",
+        "curves",
+        "--config",
+        str(cfg_path),
+        "--input-dir",
+        str(inputs),
+        "--channels-dir",
+        str(tmp_path / "channels"),
+        "--db",
+        str(db),
+    ]
+    assert runner.invoke(app, args).exit_code == 0
+    rid = "zenodo.15462543::k1.csv"
+
+    # 模拟历史 v1 曲线完成人工审核并发布绑定证据哈希的已审批实验观察 KG 断言
+    with sqlite_session(db) as conn:
+        conn.execute("UPDATE ingest_batches SET importer_version='curve_ingest_v1'")
+        conn.execute(
+            "UPDATE curve_records SET extractor_version='curve_extract_v1', feature_params_json='{}'"
+        )
+    res_dec = runner.invoke(
+        app,
+        [
+            "review",
+            "decide",
+            rid,
+            "--verdict",
+            "valid",
+            "--reviewer",
+            "alice",
+            "--rationale",
+            "v1 verified",
+            "--db",
+            str(db),
+        ],
+    )
+    assert res_dec.exit_code == 0, res_dec.output
+    with sqlite_session(db, readonly=True) as conn:
+        sha_v1 = compute_experiment_evidence_sha256(conn, rid)
+        assert sha_v1 is not None
+
+    kg_file = tmp_path / "kg.yaml"
+
+    def _write_kg(ev_sha: str) -> None:
+        kg_file.write_text(
+            yaml.safe_dump(
+                {
+                    "entities": [
+                        {"entity_id": "e_peek", "category": "material_process", "canonical_name": "PEEK"},
+                        {"entity_id": "e_peak", "category": "curve_feature", "canonical_name": "peak_98"},
+                    ],
+                    "assertions": [
+                        {
+                            "assertion_id": "a_obs_1",
+                            "subject_id": "e_peek",
+                            "predicate": "exhibits_feature",
+                            "object_id": "e_peak",
+                            "assertion_kind": "experimental_observation",
+                            "experiment_record_id": rid,
+                            "record_origin": "public_dataset",
+                            "evidence_locator": "k1.csv",
+                            "evidence_quote": "peak 98 MPa",
+                            "qualifiers": {"experiment_evidence_sha256": ev_sha},
+                            "review_status": "human_approved",
+                            "reviewer": "alice",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    _write_kg(sha_v1)
+    import_kg_snapshot(db, kg_file)
+    with sqlite_session(db, readonly=True) as conn:
+        assert [a["assertion_id"] for a in fetch_approved_kg_snapshot(conn)["assertions"]] == ["a_obs_1"]
+
+    # 1) 普通同源重跑必须 fail-closed，绝不静默重算导致已审批 KG 断言退出图谱投影
+    res_blocked = runner.invoke(app, args)
+    assert res_blocked.exit_code != 0
+    with sqlite_session(db, readonly=True) as conn:
+        assert (
+            conn.execute("SELECT extractor_version FROM curve_records WHERE record_id=?", (rid,)).fetchone()[0]
+            == "curve_extract_v1"
+        )
+        assert [a["assertion_id"] for a in fetch_approved_kg_snapshot(conn)["assertions"]] == ["a_obs_1"]
+
+    # 2) 显式传入 --allow-reextract-approved-kg 后升级至 v2，绝不自动重签人工证据（投影暂扣待复审）
+    res_opt_in = runner.invoke(app, [*args, "--allow-reextract-approved-kg"])
+    assert res_opt_in.exit_code == 0, res_opt_in.output
+    with sqlite_session(db, readonly=True) as conn:
+        assert (
+            conn.execute("SELECT extractor_version FROM curve_records WHERE record_id=?", (rid,)).fetchone()[0]
+            == "curve_extract_v2"
+        )
+        assert fetch_approved_kg_snapshot(conn)["assertions"] == []
+        sha_v2 = compute_experiment_evidence_sha256(conn, rid)
+        assert sha_v2 and sha_v2 != sha_v1
+
+    # 3) 人工重新复审并重签图谱快照后，已审批断言恢复进入投影
+    assert (
+        runner.invoke(
+            app,
+            [
+                "review",
+                "decide",
+                rid,
+                "--verdict",
+                "valid",
+                "--reviewer",
+                "alice",
+                "--rationale",
+                "v2 re-verified",
+                "--db",
+                str(db),
+            ],
+        ).exit_code
+        == 0
+    )
+    _write_kg(sha_v2)
+    import_kg_snapshot(db, kg_file)
+    with sqlite_session(db, readonly=True) as conn:
+        assert [a["assertion_id"] for a in fetch_approved_kg_snapshot(conn)["assertions"]] == ["a_obs_1"]

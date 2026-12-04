@@ -432,11 +432,20 @@ def ingest_curves(
     config: Annotated[Path, typer.Option()],
     input_dir: Annotated[Path, typer.Option()],
     channels_dir: Path | None = None,
+    allow_reextract_approved_kg: bool = False,
     db: DbOption = None,
     as_json: JsonOption = False,
 ):
     """Normalize measured curves and extract descriptive features."""
-    _report(import_curves, as_json, _target(db), config, input_dir, channels_dir)
+    _report(
+        import_curves,
+        as_json,
+        _target(db),
+        config,
+        input_dir,
+        channels_dir,
+        allow_reextract_approved_kg=allow_reextract_approved_kg,
+    )
 
 
 @ingest_app.command("visual")

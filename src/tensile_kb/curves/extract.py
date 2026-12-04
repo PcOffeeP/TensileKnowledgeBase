@@ -71,18 +71,30 @@ def extract_curve_features(rows, cfg):
     params = cfg.extraction.model_dump(mode="json")
     has_strain = "strain" in rows[0]
     has_stress = "stress_mpa" in rows[0]
+    has_load = "load_n" in rows[0]
     paired_for_true = (
-        [(r["strain"], r["stress_mpa"]) for r in rows if "strain" in r and "stress_mpa" in r]
+        [
+            (r["strain"], r["stress_mpa"], r.get("load_n"))
+            for r in rows
+            if "strain" in r and "stress_mpa" in r
+        ]
         if has_strain and has_stress and cfg.stress_convention != "load_only"
+        else None
+    )
+    loads_for_true = (
+        [ld for _, _, ld in paired_for_true]
+        if paired_for_true is not None and has_load and all(ld is not None for _, _, ld in paired_for_true)
         else None
     )
     eligible, eligible_reason, boundary = assess_true_stress_conversion_eligibility(
         cfg.stress_convention,
         cfg.material_class,
+        strain_method=cfg.strain_method,
         has_strain=has_strain,
         has_stress=has_stress and cfg.stress_convention != "load_only",
-        strains=[e for e, _ in paired_for_true] if paired_for_true is not None else None,
-        stresses=[s for _, s in paired_for_true] if paired_for_true is not None else None,
+        strains=[e for e, _, _ in paired_for_true] if paired_for_true is not None else None,
+        stresses=[s for _, s, _ in paired_for_true] if paired_for_true is not None else None,
+        loads_n=loads_for_true,
     )
     params.update(
         true_stress_conversion_eligible=eligible,
@@ -132,7 +144,8 @@ def extract_curve_features(rows, cfg):
     peak = int(np.argmax(stress_signal))
     features.update(peak_stress_mpa=stress_signal[peak], strain_at_peak=rows[peak].get("strain"))
 
-    # 规则 3：仅限 engineering 应力口径计算静力韧度 U_T 并强制核验数学上下界
+    # 规则 3：仅限 engineering 应力口径计算能量积分；仅在存在可靠断裂跌落时写 static_toughness_mj_m3，
+    # 未拉断/截断曲线写入 recorded_interval_energy_mj_m3 并省略 static_toughness_mj_m3。
     if cfg.stress_convention == "engineering" and has_strain:
         paired_strain = [r["strain"] for r in rows if "strain" in r and "stress_mpa" in r]
         paired_stress = [r["stress_mpa"] for r in rows if "strain" in r and "stress_mpa" in r]
@@ -143,12 +156,16 @@ def extract_curve_features(rows, cfg):
                 static_toughness_strain_span=toughness.strain_span,
                 static_toughness_peak_stress_clamped_mpa=toughness.peak_stress_clamped_mpa,
                 static_toughness_backstep_points_skipped=toughness.skipped_backstep_points,
+                static_toughness_fracture_drop_observed=toughness.fracture_drop_observed,
+                static_toughness_tail_drop_ratio=toughness.tail_drop_ratio,
             )
-            if toughness.toughness_mj_m3 is not None:
+            if toughness.recorded_interval_energy_mj_m3 is not None:
                 params.update(
-                    static_toughness_mj_m3=toughness.toughness_mj_m3,
+                    recorded_interval_energy_mj_m3=toughness.recorded_interval_energy_mj_m3,
                     static_toughness_upper_bound_mj_m3=toughness.upper_bound_mj_m3,
                 )
+            if toughness.toughness_mj_m3 is not None:
+                params["static_toughness_mj_m3"] = toughness.toughness_mj_m3
             else:
                 params["static_toughness_skip_reason"] = toughness.skip_reason
 
