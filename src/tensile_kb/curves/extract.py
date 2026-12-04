@@ -144,8 +144,8 @@ def extract_curve_features(rows, cfg):
     peak = int(np.argmax(stress_signal))
     features.update(peak_stress_mpa=stress_signal[peak], strain_at_peak=rows[peak].get("strain"))
 
-    # 规则 3：仅限 engineering 应力口径计算能量积分；仅在存在可靠断裂跌落时写 static_toughness_mj_m3，
-    # 未拉断/截断曲线写入 recorded_interval_energy_mj_m3 并省略 static_toughness_mj_m3。
+    # 规则 3：仅限 engineering 应力口径计算能量积分；仅在存在非卸载确认断裂坍塌时在断裂点截断写入
+    # static_toughness_mj_m3，整段记录积分单独写入 recorded_interval_energy_mj_m3。
     if cfg.stress_convention == "engineering" and has_strain:
         paired_strain = [r["strain"] for r in rows if "strain" in r and "stress_mpa" in r]
         paired_stress = [r["stress_mpa"] for r in rows if "strain" in r and "stress_mpa" in r]
@@ -154,18 +154,22 @@ def extract_curve_features(rows, cfg):
             params.update(
                 static_toughness_method=toughness.method,
                 static_toughness_strain_span=toughness.strain_span,
+                recorded_interval_strain_span=toughness.recorded_interval_strain_span,
                 static_toughness_peak_stress_clamped_mpa=toughness.peak_stress_clamped_mpa,
                 static_toughness_backstep_points_skipped=toughness.skipped_backstep_points,
                 static_toughness_fracture_drop_observed=toughness.fracture_drop_observed,
-                static_toughness_tail_drop_ratio=toughness.tail_drop_ratio,
             )
             if toughness.recorded_interval_energy_mj_m3 is not None:
                 params.update(
                     recorded_interval_energy_mj_m3=toughness.recorded_interval_energy_mj_m3,
-                    static_toughness_upper_bound_mj_m3=toughness.upper_bound_mj_m3,
+                    recorded_interval_upper_bound_mj_m3=toughness.recorded_interval_upper_bound_mj_m3,
                 )
             if toughness.toughness_mj_m3 is not None:
-                params["static_toughness_mj_m3"] = toughness.toughness_mj_m3
+                params.update(
+                    static_toughness_mj_m3=toughness.toughness_mj_m3,
+                    static_toughness_upper_bound_mj_m3=toughness.upper_bound_mj_m3,
+                    static_toughness_fracture_index=toughness.fracture_index,
+                )
             else:
                 params["static_toughness_skip_reason"] = toughness.skip_reason
 

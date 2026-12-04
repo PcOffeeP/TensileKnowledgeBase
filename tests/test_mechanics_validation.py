@@ -194,13 +194,15 @@ def test_rule2_plasticity_bounds_and_same_convention_ordering() -> None:
 
 
 def test_rule3_static_toughness_computation_ringing_and_contract_bounds() -> None:
-    # 含断后负向传感器振铃与微小回跳点的工程曲线：钳零后仍严格满足数学界
+    # 含断后负向传感器振铃与微小回跳点的工程曲线：在确认断裂点截断并严格满足数学界
     strains = [0.0, 0.01, 0.02, 0.0195, 0.03, 0.035, 0.04]
     stresses = [0.0, 50.0, 100.0, 95.0, 80.0, -3.0, -8.0]
     res = compute_engineering_static_toughness(strains, stresses)
     assert res.method == STATIC_TOUGHNESS_METHOD
     assert res.peak_stress_clamped_mpa == pytest.approx(100.0)
-    assert res.strain_span == pytest.approx(0.04)
+    assert res.fracture_index == 5
+    assert res.strain_span == pytest.approx(0.035)
+    assert res.recorded_interval_strain_span == pytest.approx(0.04)
     assert res.skipped_backstep_points == 1
     assert res.toughness_mj_m3 is not None
     # 0->0.01: 0.25; 0.01->0.02: 0.75; skip 0.0195 (backstep), then reload 0.0195->0.03 crosses
@@ -208,6 +210,28 @@ def test_rule3_static_toughness_computation_ringing_and_contract_bounds() -> Non
     expected_reload = 0.5 * ((95.0 + (0.0005 / 0.0105) * (80.0 - 95.0)) + 80.0) * 0.01
     assert res.toughness_mj_m3 == pytest.approx(0.25 + 0.75 + expected_reload + 0.20)
     assert 0.0 < res.toughness_mj_m3 <= res.upper_bound_mj_m3 * (1.0 + 1e-6)
+
+    # 完整试样弹性加载-卸载曲线（ε=[0, 0.001, 0], σ=[0, 200, 0]）：仅写区间能量 0.1，不写静力韧度
+    elastic_unload = compute_engineering_static_toughness([0.0, 0.001, 0.0], [0.0, 200.0, 0.0])
+    assert elastic_unload.fracture_drop_observed is False
+    assert elastic_unload.toughness_mj_m3 is None
+    assert elastic_unload.recorded_interval_energy_mj_m3 == pytest.approx(0.1)
+
+    # 断后残余正偏置尾段不得污染静力韧度：
+    # [0, 0.01, 0.02, 0.02] / [0, 100, 100, 0] -> 1.5 MJ/m^3；追加 (1.0, 5) 后仅区间能量升至 3.95，韧度恒为 1.5
+    frac_base = compute_engineering_static_toughness(
+        [0.0, 0.01, 0.02, 0.02], [0.0, 100.0, 100.0, 0.0]
+    )
+    assert frac_base.fracture_index == 3
+    assert frac_base.toughness_mj_m3 == pytest.approx(1.5)
+    assert frac_base.recorded_interval_energy_mj_m3 == pytest.approx(1.5)
+
+    frac_tail = compute_engineering_static_toughness(
+        [0.0, 0.01, 0.02, 0.02, 1.0], [0.0, 100.0, 100.0, 0.0, 5.0]
+    )
+    assert frac_tail.fracture_index == 3
+    assert frac_tail.toughness_mj_m3 == pytest.approx(1.5)
+    assert frac_tail.recorded_interval_energy_mj_m3 == pytest.approx(3.95)
 
     # 同应变断裂后零载尾段：ε=[0, 0.02, 0.02, 0.10], σ=[0, 100, 0, 0] 精确面积为 1.0（绝非 5.0）
     drop_res = compute_engineering_static_toughness([0.0, 0.02, 0.02, 0.10], [0.0, 100.0, 0.0, 0.0])
@@ -357,7 +381,14 @@ def test_rule4_pre_necking_true_stress_strain_conversion_guard() -> None:
         assert res.true_strain == pytest.approx([math.log(1.0 + e) for e in strains])
         assert res.true_stress_mpa == pytest.approx([s * (1.0 + e) for e, s in zip(strains, stresses)])
 
-    # 非标距应变来源（crosshead_displacement / unknown / mixed）稳定拒绝
+    # 省略 strain_method（缺省视为 unknown）与三种非标距应变来源均稳定拒绝
+    with pytest.raises(ValueError, match="纯标距应变"):
+        convert_engineering_to_true_pre_necking(
+            [0.0, 0.01],
+            [0.0, 200.0],
+            stress_convention="engineering",
+            material_class="金属",
+        )
     for non_gauge in ("crosshead_displacement", "unknown", "mixed"):
         with pytest.raises(ValueError, match="纯标距应变"):
             convert_engineering_to_true_pre_necking(
@@ -398,6 +429,7 @@ def test_rule4_pre_necking_true_stress_strain_conversion_guard() -> None:
             post_neck_stresses,
             stress_convention="engineering",
             material_class="金属",
+            strain_method="extensometer",
         )
 
     # 显式传入更大 peak_strain 绝不能放宽检测到的最大力点上限（0.16 > 检测峰值 0.12 必须拒绝）
@@ -407,6 +439,7 @@ def test_rule4_pre_necking_true_stress_strain_conversion_guard() -> None:
             [0.0, 350.0, 400.0],
             stress_convention="engineering",
             material_class="金属",
+            strain_method="extensometer",
             peak_strain=0.20,
         )
 
@@ -417,6 +450,7 @@ def test_rule4_pre_necking_true_stress_strain_conversion_guard() -> None:
             stresses,
             stress_convention="engineering",
             material_class="金属",
+            strain_method="extensometer",
             peak_strain=0.05,
         )
 
@@ -428,6 +462,7 @@ def test_rule4_pre_necking_true_stress_strain_conversion_guard() -> None:
                 [0.0, 100.0],
                 stress_convention="engineering",
                 material_class="金属",
+                strain_method="extensometer",
             )
 
     # 非金属及非精确 '金属' 标签（高分子/复材/陶瓷/metal/带空白 ' 金属 '）稳定拒绝
@@ -438,6 +473,7 @@ def test_rule4_pre_necking_true_stress_strain_conversion_guard() -> None:
                 stresses,
                 stress_convention="engineering",
                 material_class=non_metal,
+                strain_method="extensometer",
             )
 
     # 非 engineering 口径（true / load_only / unknown）稳定拒绝
@@ -448,6 +484,7 @@ def test_rule4_pre_necking_true_stress_strain_conversion_guard() -> None:
                 stresses,
                 stress_convention=bad_conv,
                 material_class="金属",
+                strain_method="extensometer",
             )
 
 
@@ -580,7 +617,11 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     cu_sig = [11.5, 17.25, 23.0, 28.75, 34.5, 46.0, 150.0, 210.0, 160.0, 0.0]
     with pytest.raises(ValueError, match="颈缩起始点"):
         convert_engineering_to_true_pre_necking(
-            cu_eps, cu_sig, stress_convention="engineering", material_class="金属"
+            cu_eps,
+            cu_sig,
+            stress_convention="engineering",
+            material_class="金属",
+            strain_method="extensometer",
         )
     end_idx = params_cu["true_stress_conversion_pre_necking_end_index"]
     cu_prefix = convert_engineering_to_true_pre_necking(
@@ -588,6 +629,7 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
         cu_sig[: end_idx + 1],
         stress_convention="engineering",
         material_class="金属",
+        strain_method="extensometer",
     )
     assert cu_prefix.peak_strain == pytest.approx(0.15)
     assert params_cu["static_toughness_fracture_drop_observed"] is True
@@ -611,7 +653,11 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     assert params_bm["true_stress_conversion_reason"] == "pre_necking_strain_exceeds_peak_strain"
     with pytest.raises(ValueError, match="颈缩起始点"):
         convert_engineering_to_true_pre_necking(
-            [0.0, 0.08, 0.05], [0.0, 100.0, 110.0], stress_convention="engineering", material_class="金属"
+            [0.0, 0.08, 0.05],
+            [0.0, 100.0, 110.0],
+            stress_convention="engineering",
+            material_class="金属",
+            strain_method="extensometer",
         )
 
     # 1c) 纯预颈缩截断金属曲线（仍在上升未拉断）：
@@ -625,8 +671,28 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     assert params_pre["true_stress_conversion_pre_necking_end_index"] == 3
     assert "static_toughness_mj_m3" not in params_pre
     assert params_pre["static_toughness_fracture_drop_observed"] is False
-    assert params_pre["static_toughness_skip_reason"] == "no_fracture_drop_evidence"
+    assert params_pre["static_toughness_skip_reason"] == "no_confirmed_fracture_boundary"
     assert params_pre["recorded_interval_energy_mj_m3"] == pytest.approx(29.6)
+
+    # 1c-ii) 入库回归：完整试样弹性加载-卸载 [0, 0.001, 0] / [0, 200, 0] 只写区间能量 0.1，不写静力韧度；
+    # 断后追加正偏置尾段 (1.0, 5) 只改变区间能量（1.5 -> 3.95），不改变静力韧度（恒为 1.5）。
+    _, curve_el_un, _, _ = _run_curve(
+        backstep_metal_cfg,
+        "strain,stress\n0.0,0.0\n0.001,200.0\n0.0,0.0\n",
+        "elastic_unload_intact",
+    )
+    p_eu = json.loads(curve_el_un["feature_params_json"])
+    assert "static_toughness_mj_m3" not in p_eu
+    assert p_eu["recorded_interval_energy_mj_m3"] == pytest.approx(0.1)
+
+    _, curve_ft, _, _ = _run_curve(
+        backstep_metal_cfg,
+        "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,0.0\n1.0,5.0\n",
+        "fractured_with_bias_tail",
+    )
+    p_ft = json.loads(curve_ft["feature_params_json"])
+    assert p_ft["static_toughness_mj_m3"] == pytest.approx(1.5)
+    assert p_ft["recorded_interval_energy_mj_m3"] == pytest.approx(3.95)
 
     for sm, expected_ok in (
         ("dic_2d", True),
