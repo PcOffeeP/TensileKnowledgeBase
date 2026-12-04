@@ -9,11 +9,12 @@ Callister《Materials Science and Engineering》提供 5 项共享纯函数能�
 2. 规则 2（塑性指标几何界与同口径序关系）：$0 \\le Z < 1$、塑对塑 $0 \\le A_g \\le A$、
    总对总 $0 \\le A_{gt} \\le A_t$、$A > 0$；严禁跨口径比较 $A_{gt}$ 与 $A$。
 3. 规则 3（工程曲线静力韧度 $U_T$ 数学边界）：仅限 `stress_convention == 'engineering'`，
-   对断后负向振铃钳零并沿前进单调应变包络梯形积分，强制 $0 < U_T \\le R_m \\cdot \\Delta\\varepsilon (1 + 10^{-6})$。
+   对断后负向振铃钳零并沿前进单调应变包络（含同应变断裂更新与重载交点插值）梯形积分，
+   强制 $0 < U_T \\le R_m \\cdot \\Delta\\varepsilon (1 + 10^{-6})$。
 4. 规则 4（预颈缩真应力-真应变换算守卫）：严格守住 `stress_convention == 'engineering'`、
    致密金属（`material_class == '金属'`）与 $\\varepsilon \\le \\varepsilon_{\\text{peak}}$ 三道前提。
 5. 规则 5（$\\sigma_y / E$ 弹性极限应变数量级探针）：按材料大类分流合理窗，并捕获高危单位错位
-   （比值 $> 0.5$ 或 $< 10^{-5}$）；曲线侧对横梁位移表观斜率严格跳过。
+   （比值 $> 0.5$ 或 $< 10^{-5}$）；非纯标距模量（横梁位移/未知/混合来源）严格跳过。
 """
 
 from __future__ import annotations
@@ -23,7 +24,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from tensile_kb.domain.enums import StressConvention
+from tensile_kb.domain.enums import StrainMethod, StressConvention
+
+SCALAR_PHYSICS_RULE_VERSION = "scalar_physics_v1"
 
 STRENGTH_ORDER_TOL_MPA = 1e-9
 RATIO_ORDER_TOL = 1e-9
@@ -52,6 +55,29 @@ _MATERIAL_CLASS_ALIASES: dict[str, str] = {
     "陶瓷": "陶瓷",
     "ceramic": "陶瓷",
 }
+
+GAUGE_STRAIN_METHODS: frozenset[str] = frozenset(
+    {StrainMethod.DIC_2D.value, StrainMethod.EXTENSOMETER.value}
+)
+NON_GAUGE_STRAIN_METHODS: frozenset[str] = frozenset(
+    {
+        StrainMethod.CROSSHEAD_DISPLACEMENT.value,
+        StrainMethod.UNKNOWN.value,
+        StrainMethod.MIXED.value,
+        StrainMethod.NONE.value,
+    }
+)
+_NON_GAUGE_MODULUS_SOURCES: frozenset[str] = frozenset(
+    {
+        "crosshead",
+        "crosshead_displacement",
+        "apparent",
+        "apparent_crosshead",
+        "unknown",
+        "mixed",
+        "none",
+    }
+)
 
 # 标量性能表标准键名与显式单位后缀约定（未带明确单位后缀的键保守跳过，严禁猜测单位）。
 STRESS_UNIT_TO_MPA: dict[str, float] = {
@@ -169,7 +195,6 @@ class TrueStressStrainResult:
     peak_index: int
     peak_strain: float
     peak_engineering_stress_mpa: float
-    truncated: bool
 
 
 def normalize_material_class(material_class: str | None) -> str | None:
@@ -179,10 +204,18 @@ def normalize_material_class(material_class: str | None) -> str | None:
     return _MATERIAL_CLASS_ALIASES.get(material_class.strip().lower())
 
 
+def is_dense_metal_label(material_class: str | None) -> bool:
+    """规则 4 严格标签校验：仅允许精确的致密金属大类标签 '金属'."""
+    return isinstance(material_class, str) and material_class.strip() == "金属"
+
+
 def _finite_number(value: Any, *, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{field_name} 必须为有限实数，实际收到 {value!r}")
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{field_name} 数值超出有限浮点表示范围") from exc
     if not math.isfinite(num):
         raise ValueError(f"{field_name} 不可为 NaN 或无穷大，实际收到 {value!r}")
     return num
@@ -198,6 +231,36 @@ def _resolve_scalar_metric_key(raw_key: str) -> tuple[str, float] | None:
     if unit in RATIO_UNIT_TO_RATIO and prefix in _RATIO_PREFIX_TO_CANONICAL:
         return (_RATIO_PREFIX_TO_CANONICAL[prefix], RATIO_UNIT_TO_RATIO[unit])
     return None
+
+
+def _scalar_modulus_is_non_gauge(
+    reported_metrics: Mapping[str, Any],
+    process_params: Mapping[str, Any] | None = None,
+) -> bool:
+    """判定标量记录是否显式声明其模量/应变来自非标距通道（横梁位移、未知或混合来源）."""
+    sources = [reported_metrics]
+    if process_params:
+        sources.append(process_params)
+    for mapping in sources:
+        for raw_key, raw_val in mapping.items():
+            if not isinstance(raw_key, str):
+                continue
+            key = raw_key.strip().lower()
+            if key in {"slope_is_apparent_crosshead", "modulus_is_apparent_crosshead"} and (
+                raw_val is True
+                or (isinstance(raw_val, str) and raw_val.strip().lower() in {"true", "1"})
+            ):
+                return True
+            if (
+                key in {"strain_method", "modulus_strain_method", "modulus_source"}
+                and isinstance(raw_val, str)
+                and (
+                    raw_val.strip().lower() in NON_GAUGE_STRAIN_METHODS
+                    or raw_val.strip().lower() in _NON_GAUGE_MODULUS_SOURCES
+                )
+            ):
+                return True
+    return False
 
 
 def evaluate_yield_to_modulus(
@@ -262,26 +325,25 @@ def validate_scalar_metrics(
     reported_metrics: Mapping[str, Any],
     *,
     material_class: str | None = None,
+    process_params: Mapping[str, Any] | None = None,
 ) -> ScalarPhysicsReport:
     """规则 1、2 与规则 5（标量表侧）：核验 `reported_metrics` 的物理语义一致性.
 
     - 未知键或无明确单位后缀的键保守跳过，不猜测单位；
+    - 同义键顺序无关：对所有显式取值做硬边界检查，并统一比较最值防后键覆盖前键；
     - 脆性材料缺失屈服强度（或显式为 None）完全合法；
     - 高分子屈服应力 sigma_y 绝不与断裂应力 sigma_b 比较；
-    - 延伸率仅在同口径下比较（塑对塑 A_g <= A、总对总 A_gt <= A_t），严禁比较 A_gt 与 A。
+    - 延伸率仅在同口径下比较（塑对塑 A_g <= A、总对总 A_gt <= A_t），严禁比较 A_gt 与 A；
+    - 若记录显式声明横梁位移/未知/混合应变或表观模量，跳过规则 5 避免误判。
     """
     errors: list[PhysicsFinding] = []
     warnings: list[PhysicsFinding] = []
-    parsed: dict[str, float] = {}
-    parsed_sources: dict[str, str] = {}
+    parsed_entries: dict[str, list[tuple[str, float]]] = {}
 
-    for raw_key, raw_value in reported_metrics.items():
-        if not isinstance(raw_key, str):
-            continue
+    for raw_key in sorted(k for k in reported_metrics if isinstance(k, str)):
+        raw_value = reported_metrics[raw_key]
         resolved = _resolve_scalar_metric_key(raw_key)
-        if resolved is None:
-            continue
-        if raw_value is None:
+        if resolved is None or raw_value is None:
             continue
         canonical, scale = resolved
         try:
@@ -299,30 +361,33 @@ def validate_scalar_metrics(
                 )
             )
             continue
-        if canonical in parsed:
-            prev = parsed[canonical]
-            tol = DUPLICATE_METRIC_REL_TOL * max(1.0, abs(prev), abs(scaled))
-            if abs(prev - scaled) > tol:
-                errors.append(
-                    PhysicsFinding(
-                        code="duplicate_metric_conflict",
-                        rule="scalar_consistency",
-                        severity="error",
-                        message=(
-                            f"同义标量指标冲突：{parsed_sources[canonical]}={prev:.6g} 与 "
-                            f"{raw_key}={scaled:.6g}（统一换算后不一致）"
-                        ),
-                        details={
-                            "canonical": canonical,
-                            "keys": [parsed_sources[canonical], raw_key],
-                        },
-                    )
-                )
-                continue
-        parsed[canonical] = scaled
-        parsed_sources[canonical] = raw_key
+        parsed_entries.setdefault(canonical, []).append((raw_key, scaled))
 
-    # 基础正性校验（应力与模量必须为正）
+    # 顺序无关的同义键冲突检查与规范值汇总
+    parsed: dict[str, float] = {}
+    for canonical, items in sorted(parsed_entries.items()):
+        vals = [v for _, v in items]
+        lo_val, hi_val = min(vals), max(vals)
+        tol = DUPLICATE_METRIC_REL_TOL * max(1.0, abs(lo_val), abs(hi_val))
+        if len(items) > 1 and (hi_val - lo_val) > tol:
+            errors.append(
+                PhysicsFinding(
+                    code="duplicate_metric_conflict",
+                    rule="scalar_consistency",
+                    severity="error",
+                    message=(
+                        f"同义标量指标冲突：{items[0][0]}={items[0][1]:.6g} 与 "
+                        f"{items[-1][0]}={items[-1][1]:.6g}（统一换算后不一致）"
+                    ),
+                    details={"canonical": canonical, "keys": [k for k, _ in items]},
+                )
+            )
+        parsed[canonical] = sum(vals) / len(vals)
+
+    def _vals(field_key: str) -> list[float]:
+        return [v for _, v in parsed_entries.get(field_key, ())]
+
+    # 基础正性校验（对每个显式同义取值均生效，防止被后键掩盖）
     for field_key, label in (
         ("tensile_strength", "工程抗拉强度 R_m / sigma_m"),
         ("yield_strength", "屈服强度 R_p0.2 / sigma_y"),
@@ -330,87 +395,96 @@ def validate_scalar_metrics(
         ("upper_yield_strength", "上屈服强度 R_eH"),
         ("youngs_modulus", "弹性模量 E"),
     ):
-        val = parsed.get(field_key)
-        if val is not None and val <= 0.0:
+        vals = _vals(field_key)
+        if vals and min(vals) <= 0.0:
+            bad = min(vals)
             errors.append(
                 PhysicsFinding(
                     code=f"non_positive_{field_key}",
                     rule="rule_1_strength_bounds",
                     severity="error",
-                    message=f"规则 1：{label} 必须为正数，实际为 {val:.6g} MPa",
-                    details={"field": field_key, "value_mpa": val},
+                    message=f"规则 1：{label} 必须为正数，实际为 {bad:.6g} MPa",
+                    details={"field": field_key, "value_mpa": bad},
                 )
             )
 
-    # 规则 1：工程口径强度序关系
-    rp02 = parsed.get("yield_strength")
-    rm = parsed.get("tensile_strength")
-    if rp02 is not None and rm is not None and rp02 > rm + STRENGTH_ORDER_TOL_MPA:
-        errors.append(
-            PhysicsFinding(
-                code="yield_exceeds_tensile_strength",
-                rule="rule_1_strength_order",
-                severity="error",
-                message=(
-                    f"规则 1：工程口径下屈服强度 ({rp02:.6g} MPa) 不得超过抗拉强度 ({rm:.6g} MPa)"
-                ),
-                details={"yield_strength_mpa": rp02, "tensile_strength_mpa": rm},
+    # 规则 1：工程口径强度序关系（按最严格显式取值对比，顺序无关）
+    rp02_vals = _vals("yield_strength")
+    rm_vals = _vals("tensile_strength")
+    if rp02_vals and rm_vals:
+        rp02_hi, rm_lo = max(rp02_vals), min(rm_vals)
+        if rp02_hi > rm_lo + STRENGTH_ORDER_TOL_MPA:
+            errors.append(
+                PhysicsFinding(
+                    code="yield_exceeds_tensile_strength",
+                    rule="rule_1_strength_order",
+                    severity="error",
+                    message=(
+                        f"规则 1：工程口径下屈服强度 ({rp02_hi:.6g} MPa) 不得超过抗拉强度 ({rm_lo:.6g} MPa)"
+                    ),
+                    details={"yield_strength_mpa": rp02_hi, "tensile_strength_mpa": rm_lo},
+                )
             )
-        )
 
-    rel = parsed.get("lower_yield_strength")
-    reh = parsed.get("upper_yield_strength")
-    if rel is not None and reh is not None and rel > reh + STRENGTH_ORDER_TOL_MPA:
-        errors.append(
-            PhysicsFinding(
-                code="lower_yield_exceeds_upper_yield",
-                rule="rule_1_strength_order",
-                severity="error",
-                message=(
-                    f"规则 1：下屈服强度 R_eL ({rel:.6g} MPa) 不得超过上屈服强度 R_eH ({reh:.6g} MPa)"
-                ),
-                details={"lower_yield_strength_mpa": rel, "upper_yield_strength_mpa": reh},
+    rel_vals = _vals("lower_yield_strength")
+    reh_vals = _vals("upper_yield_strength")
+    if rel_vals and reh_vals:
+        rel_hi, reh_lo = max(rel_vals), min(reh_vals)
+        if rel_hi > reh_lo + STRENGTH_ORDER_TOL_MPA:
+            errors.append(
+                PhysicsFinding(
+                    code="lower_yield_exceeds_upper_yield",
+                    rule="rule_1_strength_order",
+                    severity="error",
+                    message=(
+                        f"规则 1：下屈服强度 R_eL ({rel_hi:.6g} MPa) 不得超过上屈服强度 R_eH ({reh_lo:.6g} MPa)"
+                    ),
+                    details={"lower_yield_strength_mpa": rel_hi, "upper_yield_strength_mpa": reh_lo},
+                )
             )
-        )
 
-    if reh is not None and rm is not None and reh > rm + STRENGTH_ORDER_TOL_MPA:
-        warnings.append(
-            PhysicsFinding(
-                code="upper_yield_exceeds_tensile_strength",
-                rule="rule_1_strength_order_soft",
-                severity="warning",
-                message=(
-                    f"规则 1 软提示：上屈服强度 R_eH ({reh:.6g} MPa) 高于抗拉强度 R_m ({rm:.6g} MPa)，"
-                    "请核实是否属于强上屈服峰情形"
-                ),
-                details={"upper_yield_strength_mpa": reh, "tensile_strength_mpa": rm},
+    if reh_vals and rm_vals:
+        reh_hi, rm_lo = max(reh_vals), min(rm_vals)
+        if reh_hi > rm_lo + STRENGTH_ORDER_TOL_MPA:
+            warnings.append(
+                PhysicsFinding(
+                    code="upper_yield_exceeds_tensile_strength",
+                    rule="rule_1_strength_order_soft",
+                    severity="warning",
+                    message=(
+                        f"规则 1 软提示：上屈服强度 R_eH ({reh_hi:.6g} MPa) 高于抗拉强度 R_m ({rm_lo:.6g} MPa)，"
+                        "请核实是否属于强上屈服峰情形"
+                    ),
+                    details={"upper_yield_strength_mpa": reh_hi, "tensile_strength_mpa": rm_lo},
+                )
             )
-        )
 
-    # 规则 2：塑性指标几何界与同口径序关系
-    z = parsed.get("reduction_of_area")
-    if z is not None and (z < 0.0 or z >= 1.0):
+    # 规则 2：塑性指标几何界与同口径序关系（对全部显式取值检查，顺序无关）
+    z_vals = _vals("reduction_of_area")
+    if z_vals and (min(z_vals) < 0.0 or max(z_vals) >= 1.0):
+        bad_z = min(z_vals) if min(z_vals) < 0.0 else max(z_vals)
         errors.append(
             PhysicsFinding(
                 code="reduction_of_area_out_of_bounds",
                 rule="rule_2_plasticity_bounds",
                 severity="error",
                 message=(
-                    f"规则 2：断面收缩率 Z 必须满足 0 <= Z < 1 (0% <= Z < 100%)，实际为 {z:.6g}"
+                    f"规则 2：断面收缩率 Z 必须满足 0 <= Z < 1 (0% <= Z < 100%)，实际为 {bad_z:.6g}"
                 ),
-                details={"reduction_of_area_ratio": z},
+                details={"reduction_of_area_ratio": bad_z},
             )
         )
 
-    a_val = parsed.get("a")
-    if a_val is not None and a_val <= 0.0:
+    a_vals = _vals("a")
+    if a_vals and min(a_vals) <= 0.0:
+        bad_a = min(a_vals)
         errors.append(
             PhysicsFinding(
                 code="elongation_after_fracture_non_positive",
                 rule="rule_2_plasticity_bounds",
                 severity="error",
-                message=f"规则 2：已断裂标量记录的断后伸长率 A 必须满足 A > 0，实际为 {a_val:.6g}",
-                details={"a_ratio": a_val},
+                message=f"规则 2：已断裂标量记录的断后伸长率 A 必须满足 A > 0，实际为 {bad_a:.6g}",
+                details={"a_ratio": bad_a},
             )
         )
 
@@ -419,82 +493,106 @@ def validate_scalar_metrics(
         ("agt", "最大力总延伸率 A_gt"),
         ("at", "断裂总延伸率 A_t"),
     ):
-        val = parsed.get(key)
-        if val is not None and val < 0.0:
+        vals = _vals(key)
+        if vals and min(vals) < 0.0:
+            bad_v = min(vals)
             errors.append(
                 PhysicsFinding(
                     code=f"{key}_negative",
                     rule="rule_2_plasticity_bounds",
                     severity="error",
-                    message=f"规则 2：{label} 必须满足 >= 0，实际为 {val:.6g}",
-                    details={f"{key}_ratio": val},
+                    message=f"规则 2：{label} 必须满足 >= 0，实际为 {bad_v:.6g}",
+                    details={f"{key}_ratio": bad_v},
                 )
             )
 
-    ag = parsed.get("ag")
-    if ag is not None and a_val is not None and ag > a_val + RATIO_ORDER_TOL:
-        errors.append(
-            PhysicsFinding(
-                code="ag_exceeds_a",
-                rule="rule_2_plasticity_order",
-                severity="error",
-                message=(
-                    f"规则 2：塑对塑同口径下必须满足 A_g <= A，"
-                    f"实际 A_g={ag:.6g} > A={a_val:.6g}"
-                ),
-                details={"ag_ratio": ag, "a_ratio": a_val},
-            )
-        )
-
-    agt = parsed.get("agt")
-    at_val = parsed.get("at")
-    if agt is not None and at_val is not None and agt > at_val + RATIO_ORDER_TOL:
-        errors.append(
-            PhysicsFinding(
-                code="agt_exceeds_at",
-                rule="rule_2_plasticity_order",
-                severity="error",
-                message=(
-                    f"规则 2：总对总同口径下必须满足 A_gt <= A_t，"
-                    f"实际 A_gt={agt:.6g} > A_t={at_val:.6g}"
-                ),
-                details={"agt_ratio": agt, "at_ratio": at_val},
-            )
-        )
-
-    # 规则 5（标量侧）：同量纲显式单位下的 sigma_y / E 校验
-    sigma_y = rp02 if rp02 is not None else rel
-    modulus = parsed.get("youngs_modulus")
-    if sigma_y is not None and sigma_y > 0.0 and modulus is not None and modulus > 0.0:
-        ym = evaluate_yield_to_modulus(sigma_y, modulus, material_class=material_class)
-        details: dict[str, Any] = {
-            "yield_strength_mpa": sigma_y,
-            "youngs_modulus_mpa": modulus,
-            "ratio": ym.ratio,
-            "material_class": material_class,
-        }
-        if ym.expected_window is not None:
-            details["expected_window"] = list(ym.expected_window)
-        if ym.status == "extreme_unit_mismatch":
+    ag_vals = _vals("ag")
+    if ag_vals and a_vals:
+        ag_hi, a_lo = max(ag_vals), min(a_vals)
+        if ag_hi > a_lo + RATIO_ORDER_TOL:
             errors.append(
                 PhysicsFinding(
-                    code="yield_to_modulus_unit_mismatch",
-                    rule="rule_5_yield_to_modulus",
+                    code="ag_exceeds_a",
+                    rule="rule_2_plasticity_order",
                     severity="error",
-                    message=ym.message,
-                    details=details,
+                    message=(
+                        f"规则 2：塑对塑同口径下必须满足 A_g <= A，"
+                        f"实际 A_g={ag_hi:.6g} > A={a_lo:.6g}"
+                    ),
+                    details={"ag_ratio": ag_hi, "a_ratio": a_lo},
                 )
             )
-        elif ym.status == "out_of_material_window":
-            warnings.append(
+
+    agt_vals = _vals("agt")
+    at_vals = _vals("at")
+    if agt_vals and at_vals:
+        agt_hi, at_lo = max(agt_vals), min(at_vals)
+        if agt_hi > at_lo + RATIO_ORDER_TOL:
+            errors.append(
                 PhysicsFinding(
-                    code="yield_to_modulus_out_of_window",
-                    rule="rule_5_yield_to_modulus_soft",
-                    severity="warning",
-                    message=ym.message,
-                    details=details,
+                    code="agt_exceeds_at",
+                    rule="rule_2_plasticity_order",
+                    severity="error",
+                    message=(
+                        f"规则 2：总对总同口径下必须满足 A_gt <= A_t，"
+                        f"实际 A_gt={agt_hi:.6g} > A_t={at_lo:.6g}"
+                    ),
+                    details={"agt_ratio": agt_hi, "at_ratio": at_lo},
                 )
             )
+
+    # 规则 5（标量侧）：非标距模量优先跳过；真实标距显式单位下逐对评估最严格边界
+    if not _scalar_modulus_is_non_gauge(reported_metrics, process_params):
+        sigma_candidates = [v for v in (rp02_vals or rel_vals) if v > 0.0]
+        modulus_candidates = [v for v in _vals("youngs_modulus") if v > 0.0]
+        if sigma_candidates and modulus_candidates:
+            extreme_hit: tuple[float, float, YieldToModulusEvaluation] | None = None
+            soft_hit: tuple[float, float, YieldToModulusEvaluation] | None = None
+            for sy in sigma_candidates:
+                for mod in modulus_candidates:
+                    ym = evaluate_yield_to_modulus(sy, mod, material_class=material_class)
+                    if ym.status == "extreme_unit_mismatch" and extreme_hit is None:
+                        extreme_hit = (sy, mod, ym)
+                    elif ym.status == "out_of_material_window" and soft_hit is None:
+                        soft_hit = (sy, mod, ym)
+            if extreme_hit is not None:
+                sy, mod, ym = extreme_hit
+                details: dict[str, Any] = {
+                    "yield_strength_mpa": sy,
+                    "youngs_modulus_mpa": mod,
+                    "ratio": ym.ratio,
+                    "material_class": material_class,
+                }
+                if ym.expected_window is not None:
+                    details["expected_window"] = list(ym.expected_window)
+                errors.append(
+                    PhysicsFinding(
+                        code="yield_to_modulus_unit_mismatch",
+                        rule="rule_5_yield_to_modulus",
+                        severity="error",
+                        message=ym.message,
+                        details=details,
+                    )
+                )
+            elif soft_hit is not None:
+                sy, mod, ym = soft_hit
+                details = {
+                    "yield_strength_mpa": sy,
+                    "youngs_modulus_mpa": mod,
+                    "ratio": ym.ratio,
+                    "material_class": material_class,
+                }
+                if ym.expected_window is not None:
+                    details["expected_window"] = list(ym.expected_window)
+                warnings.append(
+                    PhysicsFinding(
+                        code="yield_to_modulus_out_of_window",
+                        rule="rule_5_yield_to_modulus_soft",
+                        severity="warning",
+                        message=ym.message,
+                        details=details,
+                    )
+                )
 
     return ScalarPhysicsReport(
         errors=tuple(errors),
@@ -534,8 +632,11 @@ def compute_engineering_static_toughness(
 
     口径说明（`forward_strain_trapezoid_clamped_nonneg_stress`）：
     1. 先对断后传感器负向振铃做非负钳零 `sigma_+ = max(sigma_eng, 0)`；
-    2. 维护历史最大应变前沿 `high_eps`，仅在应变严格前进（`eps > high_eps`）时累加梯形面积，
-       避免卸载回退段或微小传感器回跳引入虚假负面积或重复计入同一应变区间；
+    2. 维护历史最大应变前沿 `high_eps` 与前一点 `(prev_eps, prev_sig)`：
+       - 同应变垂直跌落点（`eps == high_eps`）更新起点应力但不增面积，避免断裂后零载尾段制造虚假面积；
+       - 卸载回退段（`eps < high_eps`）跳过不产生负面积；
+       - 重新越过前沿（`prev_eps < high_eps < eps`）时，用实际重载线段在 `x = high_eps` 处的
+         线性插值应力作为起点积分，不跨接旧前沿的卸载前高应力；
     3. 当 `R_m = max(sigma_+) > 0` 且 `delta_eps = max(eps) - min(eps) > 0` 时，
        强制核验 `0 < U_T <= R_m * delta_eps * (1 + 1e-6)`。
     """
@@ -566,17 +667,24 @@ def compute_engineering_static_toughness(
             skip_reason="zero_strain_span",
         )
 
-    high_eps = eps_vals[0]
-    high_sig = sig_clamped[0]
+    prev_eps = eps_vals[0]
+    prev_sig = sig_clamped[0]
+    high_eps = prev_eps
     area = 0.0
     skipped = 0
     for eps, sig in zip(eps_vals[1:], sig_clamped[1:], strict=True):
         if eps > high_eps:
-            area += 0.5 * (high_sig + sig) * (eps - high_eps)
+            if prev_eps < high_eps:
+                t = (high_eps - prev_eps) / (eps - prev_eps)
+                start_sig = prev_sig + t * (sig - prev_sig)
+            else:
+                start_sig = prev_sig
+            area += 0.5 * (start_sig + sig) * (eps - high_eps)
             high_eps = eps
-            high_sig = sig
         else:
             skipped += 1
+        prev_eps = eps
+        prev_sig = sig
 
     validate_engineering_static_toughness(area, rm, strain_span)
     return StaticToughnessResult(
@@ -597,35 +705,49 @@ def validate_curve_feature_params_toughness(
     """规则 3：校验已落盘或待入库 `feature_params` 中的工程静力韧度字段合法性.
 
     - 非 `engineering` 口径（`true` / `load_only` / `unknown`）直接放行，绝不误套工程上界；
-    - 未包含 `static_toughness_mj_m3`（如历史记录）不误报；
-    - 一旦包含 `static_toughness_mj_m3`，必须可核验且满足 `0 < U_T <= R_m * delta_eps * (1 + 1e-6)`。
+    - 未包含 `static_toughness_mj_m3` 键（历史记录）不误报；显式为 `None` 则视为非法值拦截；
+    - 当曲线记录本身具有 `peak_stress_mpa` 时以曲线列为准，并核对 JSON 内冗余峰值不得冲突。
     """
     if str(stress_convention) != StressConvention.ENGINEERING:
         return []
-    if "static_toughness_mj_m3" not in feature_params or feature_params["static_toughness_mj_m3"] is None:
+    if "static_toughness_mj_m3" not in feature_params:
         return []
+    raw_ut = feature_params["static_toughness_mj_m3"]
+    if raw_ut is None:
+        return ["规则 3：static_toughness_mj_m3 不可显式为空值 (null)"]
 
     errors: list[str] = []
-    raw_ut = feature_params["static_toughness_mj_m3"]
-    raw_peak = feature_params.get("static_toughness_peak_stress_clamped_mpa")
-    if raw_peak is None:
-        raw_peak = peak_stress_mpa
+    raw_json_peak = feature_params.get("static_toughness_peak_stress_clamped_mpa")
     raw_span = feature_params.get("static_toughness_strain_span")
     raw_upper = feature_params.get("static_toughness_upper_bound_mj_m3")
 
-    if raw_peak is None or raw_span is None:
+    if raw_span is None or (peak_stress_mpa is None and raw_json_peak is None):
         return [
             (
                 "规则 3：声明 static_toughness_mj_m3 时必须同时提供 "
                 "static_toughness_strain_span 与峰值应力"
-                "（static_toughness_peak_stress_clamped_mpa 或 peak_stress_mpa）"
+                "（peak_stress_mpa 或 static_toughness_peak_stress_clamped_mpa）"
             )
         ]
 
     try:
         u_t = _finite_number(raw_ut, field_name="static_toughness_mj_m3")
-        rm = _finite_number(raw_peak, field_name="static_toughness_peak_stress_clamped_mpa")
         span = _finite_number(raw_span, field_name="static_toughness_strain_span")
+        if peak_stress_mpa is not None:
+            rm = max(_finite_number(peak_stress_mpa, field_name="peak_stress_mpa"), 0.0)
+            if raw_json_peak is not None:
+                json_rm = _finite_number(
+                    raw_json_peak, field_name="static_toughness_peak_stress_clamped_mpa"
+                )
+                if abs(json_rm - rm) > max(1e-9, TOUGHNESS_UPPER_REL_TOL * max(1.0, rm)):
+                    errors.append(
+                        f"规则 3：feature_params 中的 static_toughness_peak_stress_clamped_mpa ({json_rm:.6g}) "
+                        f"与曲线列 peak_stress_mpa ({rm:.6g}) 冲突"
+                    )
+        else:
+            rm = _finite_number(
+                raw_json_peak, field_name="static_toughness_peak_stress_clamped_mpa"
+            )
         validate_engineering_static_toughness(u_t, rm, span)
         if raw_upper is not None:
             upper = _finite_number(raw_upper, field_name="static_toughness_upper_bound_mj_m3")
@@ -646,15 +768,26 @@ def assess_true_stress_conversion_eligibility(
     *,
     has_strain: bool,
     has_stress: bool,
+    strains: Sequence[float] | None = None,
 ) -> tuple[bool, str]:
     """规则 4：评估曲线是否满足体积守恒预颈缩真应力-真应变换算前提."""
     conv = str(stress_convention)
     if conv != StressConvention.ENGINEERING:
         return (False, f"requires_engineering_stress_convention:{conv}")
-    if normalize_material_class(material_class) != "金属":
+    if not is_dense_metal_label(material_class):
         return (False, f"requires_dense_metal_material_class:{material_class or 'unknown'}")
     if not (has_strain and has_stress):
         return (False, "missing_strain_or_stress_channel")
+    if strains is not None:
+        if not strains:
+            return (False, "empty_strain_channel")
+        for v in strains:
+            try:
+                eps = _finite_number(v, field_name="strain")
+            except (ValueError, TypeError):
+                return (False, "non_finite_strain_value")
+            if eps <= -1.0:
+                return (False, "invalid_strain_at_or_below_minus_one")
     return (True, "eligible_pre_necking_up_to_peak_strain")
 
 
@@ -665,23 +798,21 @@ def convert_engineering_to_true_pre_necking(
     stress_convention: str | StressConvention,
     material_class: str,
     peak_strain: float | None = None,
-    allow_truncate: bool = False,
 ) -> TrueStressStrainResult:
     """规则 4：致密金属预颈缩区工程应力-应变 -> 真应力-真应变换算守卫函数.
 
-    严格守住 Dieter / Callister 教材三道前置条件：
+    严格守住 Dieter / Callister 教材三道前置条件（只接受严格合规的预颈缩段，裁剪由调用方显式完成）：
     1. 仅允许 `stress_convention == 'engineering'`；
-    2. 仅允许致密金属（`material_class == '金属'`），显式拒绝高分子（银纹/空洞不满足体积不变）、复材与陶瓷；
-    3. 强制限制在最大力点/颈缩起始点之前（`epsilon <= epsilon_peak`），默认（`allow_truncate=False`）
-       对任何越过峰值点或含 `epsilon <= -1` 的输入直接抛出 `ValueError`；显式传 `allow_truncate=True`
-       时截断至最大力点并仅换算预颈缩段（仍拒绝含 `epsilon <= -1` 的非法输入）。
+    2. 仅允许致密金属（精确匹配 `material_class == '金属'`），显式拒绝高分子、复材、陶瓷及其他标签；
+    3. 强制限制在最大力点/颈缩起始点之前（`epsilon <= epsilon_peak`），显式传入 `peak_strain`
+       只能收紧而绝不能放宽检测到的最大力点上限；对任何越过峰值点或含 `epsilon <= -1` 的输入直接抛出 `ValueError`。
     """
     conv = str(stress_convention)
     if conv != StressConvention.ENGINEERING:
         raise ValueError(
             f"规则 4：预颈缩真应力换算仅允许 engineering 口径，当前 stress_convention={conv!r}"
         )
-    if normalize_material_class(material_class) != "金属":
+    if not is_dense_metal_label(material_class):
         raise ValueError(
             f"规则 4：体积守恒预颈缩真应力换算仅适用于致密金属（material_class='金属'），"
             f"当前 material_class={material_class!r}（高分子银纹/空洞、复材与陶瓷不满足体积不变假设）"
@@ -706,38 +837,23 @@ def convert_engineering_to_true_pre_necking(
         explicit_peak = _finite_number(peak_strain, field_name="peak_strain")
         if explicit_peak <= -1.0:
             raise ValueError(f"规则 4：peak_strain 必须大于 -1，实际为 {explicit_peak}")
-        cap_strain = explicit_peak
+        # 显式传入的 peak_strain 只能收紧上限，绝不能放宽曲线自身的最大力点上限。
+        cap_strain = min(detected_peak_strain, explicit_peak)
 
     has_post_peak_points = peak_idx < len(strains) - 1
     exceeds_cap = any(e > cap_strain + PEAK_STRAIN_TOL for e in strains)
-    # 若未显式传 peak_strain，则输入序列不得越过检测到的最大力点（颈缩起始点）；
-    # 若显式传 peak_strain，输入序列既不得越过 peak_strain，也不得在检测峰值之后继续卸载颈缩。
     if has_post_peak_points or exceeds_cap:
-        if not allow_truncate:
-            raise ValueError(
-                f"规则 4：输入包含越过颈缩起始点（peak_index={peak_idx}, "
-                f"epsilon_peak={cap_strain:.6g}）的数据点；超过最大力点后体积守恒换算失效"
-            )
-        kept_indices = [
-            i for i in range(peak_idx + 1) if strains[i] <= cap_strain + PEAK_STRAIN_TOL
-        ]
-        if not kept_indices:
-            raise ValueError("规则 4：按最大力点截断后无有效预颈缩数据点")
-        kept_strains = [strains[i] for i in kept_indices]
-        kept_stresses = [stresses[i] for i in kept_indices]
-        truncated = True
-    else:
-        kept_strains = strains
-        kept_stresses = stresses
-        truncated = False
+        raise ValueError(
+            f"规则 4：输入包含越过颈缩起始点（peak_index={peak_idx}, "
+            f"epsilon_peak={cap_strain:.6g}）的数据点；超过最大力点后体积守恒换算失效"
+        )
 
-    true_strain = tuple(math.log1p(e) for e in kept_strains)
-    true_stress = tuple(s * (1.0 + e) for e, s in zip(kept_strains, kept_stresses, strict=True))
+    true_strain = tuple(math.log1p(e) for e in strains)
+    true_stress = tuple(s * (1.0 + e) for e, s in zip(strains, stresses, strict=True))
     return TrueStressStrainResult(
         true_strain=true_strain,
         true_stress_mpa=true_stress,
-        peak_index=peak_idx if not truncated else len(kept_strains) - 1,
-        peak_strain=cap_strain if peak_strain is not None else detected_peak_strain,
-        peak_engineering_stress_mpa=max(kept_stresses),
-        truncated=truncated,
+        peak_index=peak_idx,
+        peak_strain=cap_strain,
+        peak_engineering_stress_mpa=stresses[peak_idx],
     )

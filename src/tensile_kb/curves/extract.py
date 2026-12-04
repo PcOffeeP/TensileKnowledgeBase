@@ -1,5 +1,6 @@
 from tensile_kb.domain.enums import CurveAutoFlagCode as Flag
 from tensile_kb.domain.mechanics import (
+    GAUGE_STRAIN_METHODS,
     assess_true_stress_conversion_eligibility,
     compute_engineering_static_toughness,
     evaluate_yield_to_modulus,
@@ -68,11 +69,13 @@ def extract_curve_features(rows, cfg):
     params = cfg.extraction.model_dump(mode="json")
     has_strain = "strain" in rows[0]
     has_stress = "stress_mpa" in rows[0]
+    all_strains = [r["strain"] for r in rows if "strain" in r] if has_strain else None
     eligible, eligible_reason = assess_true_stress_conversion_eligibility(
         cfg.stress_convention,
         cfg.material_class,
         has_strain=has_strain,
         has_stress=has_stress and cfg.stress_convention != "load_only",
+        strains=all_strains,
     )
     params.update(
         true_stress_conversion_eligible=eligible,
@@ -173,53 +176,43 @@ def extract_curve_features(rows, cfg):
                 if r2 < cfg.extraction.min_linear_r2:
                     flags.append(Flag.LOW_LINEAR_R2)
 
-                # 规则 5：sigma_y / E 数量级软标旗联动（横梁位移表观斜率严禁参与）
+                # 规则 5：sigma_y / E 数量级软标旗联动
+                # 仅在纯标距应变通道（dic_2d/extensometer）、有效弹性拟合（r2 达标且斜率 > 0）
+                # 且检出真实 0.2% 偏置屈服点时启用，绝不用横梁/混合斜率或峰值应力冒充。
                 if apparent:
                     params["yield_to_modulus_skip_reason"] = "apparent_crosshead_slope"
+                elif str(cfg.strain_method) not in GAUGE_STRAIN_METHODS:
+                    params["yield_to_modulus_skip_reason"] = "strain_method_not_pure_gauge"
+                elif r2 < cfg.extraction.min_linear_r2:
+                    params["yield_to_modulus_skip_reason"] = "low_linear_r2"
+                elif slope <= 0.0:
+                    params["yield_to_modulus_skip_reason"] = "non_positive_linear_slope"
                 else:
                     offset_yield = _estimate_offset_yield_02(
                         rows[: peak + 1], slope, intercept, interval[0]
                     )
                     peak_stress = features["peak_stress_mpa"]
-                    if offset_yield is not None and (
-                        peak_stress is None or offset_yield <= peak_stress
+                    if offset_yield is None or (
+                        peak_stress is not None and offset_yield > peak_stress
                     ):
-                        params["offset_yield_02_mpa"] = offset_yield
-                        sigma_ref = offset_yield
-                        sigma_source = "offset_yield_02_mpa"
-                    elif peak_stress is not None and peak_stress > 0.0:
-                        sigma_ref = float(peak_stress)
-                        sigma_source = "peak_stress_mpa_proxy"
+                        params["yield_to_modulus_skip_reason"] = "no_offset_yield_detected"
                     else:
-                        sigma_ref = None
-                        sigma_source = None
-
-                    if sigma_ref is not None:
-                        if slope <= 0.0:
-                            params.update(
-                                yield_to_modulus_stress_mpa=sigma_ref,
-                                yield_to_modulus_stress_source=sigma_source,
-                                yield_to_modulus_status="extreme_unit_mismatch",
-                            )
+                        params["offset_yield_02_mpa"] = offset_yield
+                        ym = evaluate_yield_to_modulus(
+                            offset_yield, slope, material_class=cfg.material_class
+                        )
+                        params.update(
+                            yield_to_modulus_ratio=ym.ratio,
+                            yield_to_modulus_stress_mpa=offset_yield,
+                            yield_to_modulus_stress_source="offset_yield_02_mpa",
+                            yield_to_modulus_status=ym.status,
+                        )
+                        if ym.expected_window is not None:
+                            params["yield_to_modulus_expected_window"] = list(ym.expected_window)
+                        if ym.status == "extreme_unit_mismatch":
                             flags.append(Flag.YIELD_TO_MODULUS_UNIT_MISMATCH)
-                        else:
-                            ym = evaluate_yield_to_modulus(
-                                sigma_ref, slope, material_class=cfg.material_class
-                            )
-                            params.update(
-                                yield_to_modulus_ratio=ym.ratio,
-                                yield_to_modulus_stress_mpa=sigma_ref,
-                                yield_to_modulus_stress_source=sigma_source,
-                                yield_to_modulus_status=ym.status,
-                            )
-                            if ym.expected_window is not None:
-                                params["yield_to_modulus_expected_window"] = list(
-                                    ym.expected_window
-                                )
-                            if ym.status == "extreme_unit_mismatch":
-                                flags.append(Flag.YIELD_TO_MODULUS_UNIT_MISMATCH)
-                            elif ym.status == "out_of_material_window":
-                                flags.append(Flag.YIELD_TO_MODULUS_ANOMALY)
+                        elif ym.status == "out_of_material_window":
+                            flags.append(Flag.YIELD_TO_MODULUS_ANOMALY)
             else:
                 params["slope_skip_reason"] = "zero_strain_variance"
                 flags.append(Flag.INSUFFICIENT_FIT_POINTS)

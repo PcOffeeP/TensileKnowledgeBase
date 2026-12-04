@@ -318,7 +318,9 @@ class ScalarBenchmarkContract(ContractBase):
         if self.source_doi:
             self.source_doi = self.source_doi.lower()
         physics = validate_scalar_metrics(
-            self.reported_metrics, material_class=self.material_class
+            self.reported_metrics,
+            material_class=self.material_class,
+            process_params=self.process_params,
         )
         if physics.errors:
             raise ValueError("; ".join(err.message for err in physics.errors))

@@ -25,7 +25,7 @@ from tensile_kb.domain.models import (
 )
 from tensile_kb.ingest.dataset_batch import begin_batch, digest, persist
 
-CURVE_IMPORTER_VERSION = "curve_ingest_v1"
+CURVE_IMPORTER_VERSION = f"curve_ingest_v2:{EXTRACTOR_VERSION}:{CURVE_RULE_VERSION}"
 
 
 def _snapshot(directory, pattern):
@@ -272,7 +272,8 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                     ["feature_params", "slope_strain_range"],
                 )
                 conn.execute(
-                    "DELETE FROM validity_reviews WHERE record_id=? AND entry_kind='auto_flag' AND rule_version=?",
+                    "DELETE FROM validity_reviews WHERE record_id=? AND entry_kind='auto_flag' "
+                    "AND (rule_version=? OR rule_version LIKE 'curve_rules_%')",
                     (rid, CURVE_RULE_VERSION),
                 )
                 for code in flags:
