@@ -65,7 +65,14 @@ def _estimate_offset_yield_02(pre_peak_rows, slope, intercept, min_strain):
     return None
 
 
-def extract_curve_features(rows, cfg, *, source_file_rel: str | None = None):
+def extract_curve_features(
+    rows,
+    cfg,
+    *,
+    source_file_rel: str | None = None,
+    file_sha256: str | None = None,
+    source_sheet: str | None = None,
+):
     import numpy as np
 
     params = cfg.extraction.model_dump(mode="json")
@@ -153,9 +160,16 @@ def extract_curve_features(rows, cfg, *, source_file_rel: str | None = None):
         paired_stress = [r["stress_mpa"] for r in rows if "strain" in r and "stress_mpa" in r]
         if len(paired_strain) >= 2:
             is_pure_gauge = str(cfg.strain_method) in GAUGE_STRAIN_METHODS
-            confirmed_files = set(getattr(cfg.extraction, "fracture_confirmed_files", ()) or ())
+            confirmations = getattr(cfg.extraction, "fracture_confirmations", ()) or ()
             specimen_fracture_confirmed = (
-                source_file_rel is not None and source_file_rel in confirmed_files
+                source_file_rel is not None
+                and file_sha256 is not None
+                and any(
+                    spec.source_file_rel == source_file_rel
+                    and spec.file_sha256 == file_sha256
+                    and spec.source_sheet == source_sheet
+                    for spec in confirmations
+                )
             )
             toughness = compute_engineering_static_toughness(
                 paired_strain,

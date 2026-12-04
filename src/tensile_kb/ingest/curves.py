@@ -249,7 +249,13 @@ def import_curves(
                         f"Cannot change normalized curve channels for protected curve {rid} "
                         "(e.g. column mapping, units, or cross_section_area_mm2)"
                     )
-                features, flags = extract_curve_features(rows, cfg, source_file_rel=rel.as_posix())
+                features, flags = extract_curve_features(
+                    rows,
+                    cfg,
+                    source_file_rel=rel.as_posix(),
+                    file_sha256=checksum,
+                    source_sheet=cfg.sheet_name,
+                )
                 # Collision-free batch-scoped filename derived from full relative path + hash.
                 safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", rel.name)
                 rel_tag = digest(source_id.encode("utf-8"))[:12]

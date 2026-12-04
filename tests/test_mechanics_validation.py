@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -29,6 +30,14 @@ TEMPLATES = Path(__file__).resolve().parents[1] / "config/datasets"
 PEEK_CFG = TEMPLATES / "zenodo_15462543_peek_iso527.example.yaml"
 METAL_CFG = TEMPLATES / "rule_framework_metal_gbt228_1.yaml"
 CERAMIC_CFG = TEMPLATES / "rule_framework_ceramic_astm_c1273.yaml"
+
+
+def _confirm_spec(rel: str, content: str | bytes, sheet: str | None = None) -> dict:
+    raw = content.encode("utf-8") if isinstance(content, str) else content
+    spec: dict = {"source_file_rel": rel, "file_sha256": hashlib.sha256(raw).hexdigest()}
+    if sheet is not None:
+        spec["source_sheet"] = sheet
+    return spec
 
 
 def _make_scalar(reported_metrics: dict, *, material_class: str = "金属") -> ScalarBenchmarkContract:
@@ -745,10 +754,7 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
             ]
         return db, curve, exp, flags
 
-    # 1) 金属正常断裂曲线（退火纯铜：E=115000 MPa, sigma_y~46 MPa, ratio~4e-4，逐试样确认断裂）-> 0 flag、写静力韧度且可换算真应力
-    metal_cfg = yaml.safe_load(METAL_CFG.read_bytes())
-    metal_cfg["extraction"]["strain_range"] = [0.0001, 0.0003]
-    metal_cfg["extraction"]["fracture_confirmed_files"] = ["specimen.csv"]
+    # 1) 金属正常断裂曲线（退火纯铜：E=115000 MPa, sigma_y~46 MPa, ratio~4e-4，逐试样哈希确认断裂）-> 0 flag、写静力韧度且可换算真应力
     copper_csv = (
         "strain,stress\n"
         "0.00010,11.5\n"
@@ -762,6 +768,9 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
         "0.20000,160.0\n"
         "0.22000,0.0\n"
     )
+    metal_cfg = yaml.safe_load(METAL_CFG.read_bytes())
+    metal_cfg["extraction"]["strain_range"] = [0.0001, 0.0003]
+    metal_cfg["extraction"]["fracture_confirmations"] = [_confirm_spec("specimen.csv", copper_csv)]
     db_cu, curve_cu, exp_cu, flags_cu = _run_curve(metal_cfg, copper_csv, "copper")
     params_cu = json.loads(curve_cu["feature_params_json"])
     assert params_cu["true_stress_conversion_eligible"] is True
@@ -819,11 +828,14 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     # 1c) 纯预颈缩截断金属曲线（仍在上升未拉断）：
     # - 标记 eligible_full_curve_pre_necking（dic_2d / extensometer 通过；crosshead/unknown/mixed 拒绝）
     # - 绝不写 static_toughness_mj_m3，仅记 recorded_interval_energy_mj_m3
-    fractured_metal_cfg = yaml.safe_load(METAL_CFG.read_bytes())
-    fractured_metal_cfg["extraction"]["strain_range"] = None
-    fractured_metal_cfg["extraction"]["fracture_confirmed_files"] = ["specimen.csv"]
+    def _confirmed_metal_cfg(csv_text: str, *, rel: str = "specimen.csv") -> dict:
+        c = yaml.safe_load(METAL_CFG.read_bytes())
+        c["extraction"]["strain_range"] = None
+        c["extraction"]["fracture_confirmations"] = [_confirm_spec(rel, csv_text)]
+        return c
+
     pre_csv = "strain,stress\n0.0,0.0\n0.02,220.0\n0.05,340.0\n0.10,420.0\n"
-    _, curve_pre, _, _ = _run_curve(fractured_metal_cfg, pre_csv, "metal_pre_only")
+    _, curve_pre, _, _ = _run_curve(_confirmed_metal_cfg(pre_csv), pre_csv, "metal_pre_only")
     params_pre = json.loads(curve_pre["feature_params_json"])
     assert params_pre["true_stress_conversion_eligible"] is True
     assert params_pre["true_stress_conversion_reason"] == "eligible_full_curve_pre_necking"
@@ -836,32 +848,31 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     # 1c-ii) 入库回归：
     # - 完整试样弹性加载-卸载 [0, 0.001, 0] / [0, 200, 0] 只写区间能量 0.1，不写静力韧度；
     # - 恒应变松弛 [0, 0.01, 0.02, 0.02, 0.02, 0.02] / [0, 100, 100, 50, 10, 4] 无独立断裂证据时不写静力韧度；
+    # - 截头曲线 (0.01, 100), (0.02, 100), (0.02, 0) 即使确认断裂也只写区间能量 1.0，不补造起点；
     # - 确认断裂曲线追加残余正偏置尾段 (1.0, 5) 只改变区间能量（1.5 -> 3.95），不改变静力韧度（恒为 1.5）；
     # - 同一断裂曲线跨五种 strain_method：仅 extensometer / dic_2d 写材料静力韧度，非纯标距只写区间/表观能量。
-    _, curve_el_un, _, _ = _run_curve(
-        fractured_metal_cfg,
-        "strain,stress\n0.0,0.0\n0.001,200.0\n0.0,0.0\n",
-        "elastic_unload_intact",
-    )
+    el_un_csv = "strain,stress\n0.0,0.0\n0.001,200.0\n0.0,0.0\n"
+    _, curve_el_un, _, _ = _run_curve(_confirmed_metal_cfg(el_un_csv), el_un_csv, "elastic_unload_intact")
     p_eu = json.loads(curve_el_un["feature_params_json"])
     assert "static_toughness_mj_m3" not in p_eu
     assert p_eu["recorded_interval_energy_mj_m3"] == pytest.approx(0.1)
 
-    _, curve_relax, _, _ = _run_curve(
-        backstep_metal_cfg,  # fracture_confirmed 默认 False
-        "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,50.0\n0.02,10.0\n0.02,4.0\n",
-        "const_strain_relaxation",
-    )
+    relax_csv = "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,50.0\n0.02,10.0\n0.02,4.0\n"
+    _, curve_relax, _, _ = _run_curve(backstep_metal_cfg, relax_csv, "const_strain_relaxation")
     p_rx = json.loads(curve_relax["feature_params_json"])
     assert "static_toughness_mj_m3" not in p_rx
     assert p_rx["static_toughness_skip_reason"] == "fracture_unconfirmed"
     assert p_rx["recorded_interval_energy_mj_m3"] == pytest.approx(1.5)
 
-    _, curve_ft, _, _ = _run_curve(
-        fractured_metal_cfg,
-        "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,0.0\n1.0,5.0\n",
-        "fractured_with_bias_tail",
-    )
+    head_trunc_csv = "strain,stress\n0.01,100.0\n0.02,100.0\n0.02,0.0\n"
+    _, curve_ht, _, _ = _run_curve(_confirmed_metal_cfg(head_trunc_csv), head_trunc_csv, "head_truncated")
+    p_ht = json.loads(curve_ht["feature_params_json"])
+    assert "static_toughness_mj_m3" not in p_ht
+    assert p_ht["static_toughness_skip_reason"] == "missing_initial_loading_origin"
+    assert p_ht["recorded_interval_energy_mj_m3"] == pytest.approx(1.0)
+
+    ft_csv = "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,0.0\n1.0,5.0\n"
+    _, curve_ft, _, _ = _run_curve(_confirmed_metal_cfg(ft_csv), ft_csv, "fractured_with_bias_tail")
     p_ft = json.loads(curve_ft["feature_params_json"])
     assert p_ft["static_toughness_mj_m3"] == pytest.approx(1.5)
     assert p_ft["recorded_interval_energy_mj_m3"] == pytest.approx(3.95)
@@ -874,10 +885,8 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
         ("unknown", False),
         ("mixed", False),
     ):
-        sm_ut_cfg = yaml.safe_load(METAL_CFG.read_bytes())
+        sm_ut_cfg = _confirmed_metal_cfg(frac_5_csv)
         sm_ut_cfg["strain_method"] = sm
-        sm_ut_cfg["extraction"]["strain_range"] = None
-        sm_ut_cfg["extraction"]["fracture_confirmed_files"] = ["specimen.csv"]
         _, c_sm_ut, _, _ = _run_curve(sm_ut_cfg, frac_5_csv, f"toughness_sm_{sm}")
         p_sm_ut = json.loads(c_sm_ut["feature_params_json"])
         assert p_sm_ut["recorded_interval_energy_mj_m3"] == pytest.approx(1.5)
@@ -889,39 +898,34 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
             assert p_sm_ut["energy_integral_is_apparent_non_gauge"] is True
             assert p_sm_ut["static_toughness_skip_reason"] == "strain_method_not_pure_gauge"
 
-    # 1c-ii-b) 同批双文件回归：断裂试样与未断裂松弛试样共用同一配置（仅确认 fractured.csv），
-    # 断言仅 fractured.csv 写入材料静力韧度，relaxation.csv 不串用断裂确认且只留区间能量
+    # 1c-ii-b) 同批双文件 + 同路径换样 + XLSX 工作表隔离回归：
+    # 1) 同批双文件仅确认 fractured.csv -> 仅 fractured.csv 写韧度；
+    # 2) 用未断裂松弛曲线覆盖 fractured.csv 后重跑原配置 -> SHA-256 失配，不再继承旧断裂确认；
+    # 3) 同一 XLSX 工作簿仅确认 Sheet1，导入 Sheet2 时不得继承 Sheet1 的断裂确认。
     pair_sub = tmp_path / "per_specimen_fracture_batch"
     pair_in = pair_sub / "inputs"
     pair_in.mkdir(parents=True)
     pair_cfg_dict = yaml.safe_load(METAL_CFG.read_bytes())
     pair_cfg_dict["extraction"]["strain_range"] = None
-    pair_cfg_dict["extraction"]["fracture_confirmed_files"] = ["fractured.csv"]
+    pair_cfg_dict["extraction"]["fracture_confirmations"] = [_confirm_spec("fractured.csv", frac_5_csv)]
     pair_cfg = pair_sub / "cfg.yaml"
     pair_db = pair_sub / "kb.db"
     pair_cfg.write_text(yaml.safe_dump(pair_cfg_dict), encoding="utf-8")
-    (pair_in / "fractured.csv").write_text(
-        "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,0.0\n", encoding="utf-8"
-    )
-    (pair_in / "relaxation.csv").write_text(
-        "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,50.0\n0.02,10.0\n0.02,4.0\n",
-        encoding="utf-8",
-    )
-    pair_res = runner.invoke(
-        app,
-        [
-            "ingest",
-            "curves",
-            "--config",
-            str(pair_cfg),
-            "--input-dir",
-            str(pair_in),
-            "--channels-dir",
-            str(pair_sub / "channels"),
-            "--db",
-            str(pair_db),
-        ],
-    )
+    (pair_in / "fractured.csv").write_text(frac_5_csv, encoding="utf-8")
+    (pair_in / "relaxation.csv").write_text(relax_csv, encoding="utf-8")
+    pair_args = [
+        "ingest",
+        "curves",
+        "--config",
+        str(pair_cfg),
+        "--input-dir",
+        str(pair_in),
+        "--channels-dir",
+        str(pair_sub / "channels"),
+        "--db",
+        str(pair_db),
+    ]
+    pair_res = runner.invoke(app, pair_args)
     assert pair_res.exit_code == 0, pair_res.output
     with sqlite_session(pair_db, readonly=True) as conn:
         pair_map = {
@@ -934,23 +938,84 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     assert "static_toughness_mj_m3" not in pair_map["relaxation.csv"]
     assert pair_map["relaxation.csv"]["recorded_interval_energy_mj_m3"] == pytest.approx(1.5)
 
+    # 同路径换样：用松弛曲线覆盖 fractured.csv 后重导，必须未确认断裂、仅保留区间能量
+    (pair_in / "fractured.csv").write_text(relax_csv, encoding="utf-8")
+    pair_res2 = runner.invoke(app, pair_args)
+    assert pair_res2.exit_code == 0, pair_res2.output
+    with sqlite_session(pair_db, readonly=True) as conn:
+        replaced = json.loads(
+            conn.execute(
+                "SELECT feature_params_json FROM curve_records WHERE source_file_rel='fractured.csv'"
+            ).fetchone()[0]
+        )
+    assert replaced["specimen_fracture_confirmed"] is False
+    assert "static_toughness_mj_m3" not in replaced
+    assert replaced["recorded_interval_energy_mj_m3"] == pytest.approx(1.5)
+
+    # 工作簿按工作表区分断裂确认：仅确认 Sheet1 时，导入同文件 Sheet2 不得继承确认
+    xl = pytest.importorskip("openpyxl")
+    wb_sub = tmp_path / "xlsx_sheet_confirm"
+    wb_in = wb_sub / "inputs"
+    wb_in.mkdir(parents=True)
+    wb = xl.Workbook()
+    ws1 = wb.active
+    ws1.title = "Sheet1"
+    ws1.append(["strain", "stress"])
+    for eps, sig in [(0.0, 0.0), (0.01, 100.0), (0.02, 100.0), (0.02, 0.0)]:
+        ws1.append([eps, sig])
+    ws2 = wb.create_sheet("Sheet2")
+    ws2.append(["strain", "stress"])
+    for eps, sig in [(0.0, 0.0), (0.01, 100.0), (0.02, 100.0), (0.02, 50.0), (0.02, 10.0), (0.02, 4.0)]:
+        ws2.append([eps, sig])
+    wb_file = wb_in / "multi.xlsx"
+    wb.save(wb_file)
+    wb_bytes = wb_file.read_bytes()
+    wb_cfg_dict = yaml.safe_load(METAL_CFG.read_bytes())
+    wb_cfg_dict.update(file_format="xlsx", file_glob="*.xlsx", sheet_name="Sheet2")
+    wb_cfg_dict["extraction"]["strain_range"] = None
+    wb_cfg_dict["extraction"]["fracture_confirmations"] = [
+        _confirm_spec("multi.xlsx", wb_bytes, sheet="Sheet1")
+    ]
+    wb_cfg = wb_sub / "cfg.yaml"
+    wb_db = wb_sub / "kb.db"
+    wb_cfg.write_text(yaml.safe_dump(wb_cfg_dict), encoding="utf-8")
+    wb_res = runner.invoke(
+        app,
+        [
+            "ingest",
+            "curves",
+            "--config",
+            str(wb_cfg),
+            "--input-dir",
+            str(wb_in),
+            "--channels-dir",
+            str(wb_sub / "channels"),
+            "--db",
+            str(wb_db),
+        ],
+    )
+    assert wb_res.exit_code == 0, wb_res.output
+    with sqlite_session(wb_db, readonly=True) as conn:
+        s2_params = json.loads(
+            conn.execute("SELECT feature_params_json FROM curve_records").fetchone()[0]
+        )
+    assert s2_params["specimen_fracture_confirmed"] is False
+    assert "static_toughness_mj_m3" not in s2_params
+    assert s2_params["recorded_interval_energy_mj_m3"] == pytest.approx(1.5)
+
     # 1c-iii) 峰后回退卸载至零后追加重复零载平台（ε=[0, 0.10, 0.20, 0.1985, 0.1985], σ=[0, 400, 300, 0, 0]）：
     # 必须保留 55 MJ/m^3 区间能量且绝不写成静力韧度
-    _, curve_un_plat, _, _ = _run_curve(
-        fractured_metal_cfg,
-        "strain,stress\n0.0,0.0\n0.10,400.0\n0.20,300.0\n0.1985,0.0\n0.1985,0.0\n",
-        "unload_then_zero_plateau",
-    )
+    up_csv = "strain,stress\n0.0,0.0\n0.10,400.0\n0.20,300.0\n0.1985,0.0\n0.1985,0.0\n"
+    _, curve_un_plat, _, _ = _run_curve(_confirmed_metal_cfg(up_csv), up_csv, "unload_then_zero_plateau")
     p_up = json.loads(curve_un_plat["feature_params_json"])
     assert "static_toughness_mj_m3" not in p_up
     assert p_up["recorded_interval_energy_mj_m3"] == pytest.approx(55.0)
 
     # 1c-iv) 退化断裂前缀（从峰值起垂直跌零 ε=[0.02, 0.02, 0.04], σ=[100, 0, 5]）：
     # 批次成功、保留 0.05 MJ/m^3 区间能量、省略 static_toughness_mj_m3
+    dp_csv = "strain,stress\n0.02,100.0\n0.02,0.0\n0.04,5.0\n"
     _, curve_deg_pre, _, _ = _run_curve(
-        fractured_metal_cfg,
-        "strain,stress\n0.02,100.0\n0.02,0.0\n0.04,5.0\n",
-        "degenerate_pre_fracture_prefix",
+        _confirmed_metal_cfg(dp_csv), dp_csv, "degenerate_pre_fracture_prefix"
     )
     p_dp = json.loads(curve_deg_pre["feature_params_json"])
     assert "static_toughness_mj_m3" not in p_dp
@@ -966,7 +1031,7 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     mix_db = mix_sub / "kb.db"
     mix_cfg_dict = yaml.safe_load(METAL_CFG.read_bytes())
     mix_cfg_dict["extraction"]["strain_range"] = None
-    mix_cfg_dict["extraction"]["fracture_confirmed_files"] = ["normal.csv"]
+    mix_cfg_dict["extraction"]["fracture_confirmations"] = [_confirm_spec("normal.csv", frac_5_csv)]
     mix_cfg.write_text(yaml.safe_dump(mix_cfg_dict), encoding="utf-8")
     (mix_in / "normal.csv").write_text(
         "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,0.0\n", encoding="utf-8"
@@ -1496,15 +1561,18 @@ def test_v1_to_v2_upgrade_recomputes_replaces_stale_auto_flags_and_preserves_hum
     inputs = tmp_path / "inputs"
     inputs.mkdir()
     db = tmp_path / "upgrade.db"
-    cfg_path = tmp_path / "peek.yaml"
-    peek_up_cfg = yaml.safe_load(PEEK_CFG.read_bytes())
-    peek_up_cfg["extraction"]["fracture_confirmed_files"] = ["s1.csv", "s2.csv", "k1.csv"]
-    cfg_path.write_text(yaml.safe_dump(peek_up_cfg), encoding="utf-8")
     fractured_curve = (
         "strain,stress\n"
         "0.0005,1.75\n0.0010,3.50\n0.0015,5.25\n0.0020,7.00\n0.0025,8.75\n"
         "0.0300,98.0\n0.0600,72.0\n0.0700,0.0\n"
     )
+    cfg_path = tmp_path / "peek.yaml"
+    peek_up_cfg = yaml.safe_load(PEEK_CFG.read_bytes())
+    peek_up_cfg["extraction"]["fracture_confirmations"] = [
+        _confirm_spec("s1.csv", fractured_curve),
+        _confirm_spec("s2.csv", fractured_curve),
+    ]
+    cfg_path.write_text(yaml.safe_dump(peek_up_cfg), encoding="utf-8")
     (inputs / "s1.csv").write_text(fractured_curve, encoding="utf-8")
     (inputs / "s2.csv").write_text(fractured_curve, encoding="utf-8")
     args = [
@@ -1633,16 +1701,16 @@ def test_v1_to_v2_upgrade_protects_approved_kg_assertion_until_explicit_opt_in(
     inputs = tmp_path / "inputs"
     inputs.mkdir()
     db = tmp_path / "kg_upgrade.db"
-    cfg_path = tmp_path / "peek.yaml"
-    peek_up_cfg = yaml.safe_load(PEEK_CFG.read_bytes())
-    peek_up_cfg["extraction"]["fracture_confirmed_files"] = ["s1.csv", "s2.csv", "k1.csv"]
-    cfg_path.write_text(yaml.safe_dump(peek_up_cfg), encoding="utf-8")
-    (inputs / "k1.csv").write_text(
+    k1_curve = (
         "strain,stress\n"
         "0.0005,1.75\n0.0010,3.50\n0.0015,5.25\n0.0020,7.00\n0.0025,8.75\n"
-        "0.0300,98.0\n0.0600,72.0\n0.0700,0.0\n",
-        encoding="utf-8",
+        "0.0300,98.0\n0.0600,72.0\n0.0700,0.0\n"
     )
+    cfg_path = tmp_path / "peek.yaml"
+    peek_up_cfg = yaml.safe_load(PEEK_CFG.read_bytes())
+    peek_up_cfg["extraction"]["fracture_confirmations"] = [_confirm_spec("k1.csv", k1_curve)]
+    cfg_path.write_text(yaml.safe_dump(peek_up_cfg), encoding="utf-8")
+    (inputs / "k1.csv").write_text(k1_curve, encoding="utf-8")
     args = [
         "ingest",
         "curves",

@@ -138,6 +138,9 @@ _RATIO_PREFIX_TO_CANONICAL: dict[str, str] = {
 STATIC_TOUGHNESS_METHOD = "forward_strain_trapezoid_clamped_nonneg_stress"
 FRACTURE_COLLAPSE_FLOOR_RATIO = 0.05
 FRACTURE_RELOAD_REJECT_RATIO = 0.20
+INITIAL_ORIGIN_MAX_STRAIN_ABS = 0.005
+INITIAL_ORIGIN_MAX_STRAIN_FRAC = 0.05
+INITIAL_ORIGIN_MAX_STRESS_RATIO = 0.10
 
 
 @dataclass(frozen=True)
@@ -807,6 +810,29 @@ def compute_engineering_static_toughness(
                 fracture_drop_observed=True,
                 fracture_index=candidate_idx,
                 skip_reason="degenerate_pre_fracture_loading_segment",
+            )
+        # 仅当记录包含接近零载荷/零应变的初始加载起点时才发布完整静力韧度，
+        # 防止截头曲线把局部区间积分误报为完整静力韧度（严禁伪造补点）。
+        max_init_strain = min(
+            INITIAL_ORIGIN_MAX_STRAIN_ABS, INITIAL_ORIGIN_MAX_STRAIN_FRAC * frac_span
+        )
+        has_initial_origin = (
+            abs(frac_eps[0]) <= max_init_strain + PEAK_STRAIN_TOL
+            and frac_sig[0] <= INITIAL_ORIGIN_MAX_STRESS_RATIO * rm + STRENGTH_ORDER_TOL_MPA
+        )
+        if not has_initial_origin:
+            return StaticToughnessResult(
+                toughness_mj_m3=None,
+                recorded_interval_energy_mj_m3=full_area,
+                upper_bound_mj_m3=None,
+                recorded_interval_upper_bound_mj_m3=rm * full_strain_span,
+                peak_stress_clamped_mpa=rm,
+                strain_span=full_strain_span,
+                recorded_interval_strain_span=full_strain_span,
+                skipped_backstep_points=skipped,
+                fracture_drop_observed=True,
+                fracture_index=candidate_idx,
+                skip_reason="missing_initial_loading_origin",
             )
         validate_engineering_static_toughness(frac_area, rm, frac_span)
         return StaticToughnessResult(
