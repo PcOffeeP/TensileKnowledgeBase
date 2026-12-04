@@ -197,7 +197,7 @@ def test_rule3_static_toughness_computation_ringing_and_contract_bounds() -> Non
     # 含断后负向传感器振铃与微小回跳点的工程曲线：在确认断裂点截断并严格满足数学界
     strains = [0.0, 0.01, 0.02, 0.0195, 0.03, 0.035, 0.04]
     stresses = [0.0, 50.0, 100.0, 95.0, 80.0, -3.0, -8.0]
-    res = compute_engineering_static_toughness(strains, stresses)
+    res = compute_engineering_static_toughness(strains, stresses, fracture_confirmed=True)
     assert res.method == STATIC_TOUGHNESS_METHOD
     assert res.peak_stress_clamped_mpa == pytest.approx(100.0)
     assert res.fracture_index == 5
@@ -211,44 +211,64 @@ def test_rule3_static_toughness_computation_ringing_and_contract_bounds() -> Non
     assert res.toughness_mj_m3 == pytest.approx(0.25 + 0.75 + expected_reload + 0.20)
     assert 0.0 < res.toughness_mj_m3 <= res.upper_bound_mj_m3 * (1.0 + 1e-6)
 
-    # 完整试样弹性加载-卸载曲线（ε=[0, 0.001, 0], σ=[0, 200, 0]）：仅写区间能量 0.1，不写静力韧度
-    elastic_unload = compute_engineering_static_toughness([0.0, 0.001, 0.0], [0.0, 200.0, 0.0])
+    # 完整试样弹性加载-卸载曲线（ε=[0, 0.001, 0], σ=[0, 200, 0]）：即便标记 fracture_confirmed 也不写静力韧度
+    elastic_unload = compute_engineering_static_toughness(
+        [0.0, 0.001, 0.0], [0.0, 200.0, 0.0], fracture_confirmed=True
+    )
     assert elastic_unload.fracture_drop_observed is False
     assert elastic_unload.toughness_mj_m3 is None
     assert elastic_unload.recorded_interval_energy_mj_m3 == pytest.approx(0.1)
 
-    # 断后残余正偏置尾段不得污染静力韧度：
+    # 完整试样恒应变松弛（无独立断裂证据 fracture_confirmed=False）：
+    # 即使应力跌破 5% 峰值，也绝不写成静力韧度，仅保留 1.5 MJ/m^3 区间能量
+    relax = compute_engineering_static_toughness(
+        [0.0, 0.01, 0.02, 0.02, 0.02, 0.02],
+        [0.0, 100.0, 100.0, 50.0, 10.0, 4.0],
+    )
+    assert relax.toughness_mj_m3 is None
+    assert relax.skip_reason == "fracture_unconfirmed"
+    assert relax.recorded_interval_energy_mj_m3 == pytest.approx(1.5)
+
+    # 断后残余正偏置尾段不得污染静力韧度（具备独立断裂证据 fracture_confirmed=True）：
     # [0, 0.01, 0.02, 0.02] / [0, 100, 100, 0] -> 1.5 MJ/m^3；追加 (1.0, 5) 后仅区间能量升至 3.95，韧度恒为 1.5
     frac_base = compute_engineering_static_toughness(
-        [0.0, 0.01, 0.02, 0.02], [0.0, 100.0, 100.0, 0.0]
+        [0.0, 0.01, 0.02, 0.02], [0.0, 100.0, 100.0, 0.0], fracture_confirmed=True
     )
     assert frac_base.fracture_index == 3
     assert frac_base.toughness_mj_m3 == pytest.approx(1.5)
     assert frac_base.recorded_interval_energy_mj_m3 == pytest.approx(1.5)
 
     frac_tail = compute_engineering_static_toughness(
-        [0.0, 0.01, 0.02, 0.02, 1.0], [0.0, 100.0, 100.0, 0.0, 5.0]
+        [0.0, 0.01, 0.02, 0.02, 1.0],
+        [0.0, 100.0, 100.0, 0.0, 5.0],
+        fracture_confirmed=True,
     )
     assert frac_tail.fracture_index == 3
     assert frac_tail.toughness_mj_m3 == pytest.approx(1.5)
     assert frac_tail.recorded_interval_energy_mj_m3 == pytest.approx(3.95)
 
     # 同应变断裂后零载尾段：ε=[0, 0.02, 0.02, 0.10], σ=[0, 100, 0, 0] 精确面积为 1.0（绝非 5.0）
-    drop_res = compute_engineering_static_toughness([0.0, 0.02, 0.02, 0.10], [0.0, 100.0, 0.0, 0.0])
+    drop_res = compute_engineering_static_toughness(
+        [0.0, 0.02, 0.02, 0.10], [0.0, 100.0, 0.0, 0.0], fracture_confirmed=True
+    )
     assert drop_res.fracture_drop_observed is True
     assert drop_res.toughness_mj_m3 == pytest.approx(1.0)
     assert drop_res.recorded_interval_energy_mj_m3 == pytest.approx(1.0)
 
     # 卸载后以不同应力重返前沿但尚未断裂：ε=[0, 0.02, 0.01, 0.03], σ=[0, 100, 20, 80]
     # 前段 [0, 0.02] 面积 1.0；重载段在 x=0.02 处插值应力为 50，[0.02, 0.03] 面积 0.5*(50+80)*0.01=0.65
-    unload_res = compute_engineering_static_toughness([0.0, 0.02, 0.01, 0.03], [0.0, 100.0, 20.0, 80.0])
+    unload_res = compute_engineering_static_toughness(
+        [0.0, 0.02, 0.01, 0.03], [0.0, 100.0, 20.0, 80.0], fracture_confirmed=True
+    )
     assert unload_res.fracture_drop_observed is False
     assert unload_res.toughness_mj_m3 is None
     assert unload_res.recorded_interval_energy_mj_m3 == pytest.approx(1.65)
 
     # 在同一卸载-重载曲线尾部追加断裂跌零 (0.035, 0.0) 后，确认断裂并写入静力韧度
     unload_frac = compute_engineering_static_toughness(
-        [0.0, 0.02, 0.01, 0.03, 0.035], [0.0, 100.0, 20.0, 80.0, 0.0]
+        [0.0, 0.02, 0.01, 0.03, 0.035],
+        [0.0, 100.0, 20.0, 80.0, 0.0],
+        fracture_confirmed=True,
     )
     assert unload_frac.fracture_drop_observed is True
     assert unload_frac.toughness_mj_m3 == pytest.approx(1.65 + 0.5 * 80.0 * 0.005)
@@ -284,21 +304,26 @@ def test_rule3_static_toughness_computation_ringing_and_contract_bounds() -> Non
             self.reads += 1
             return self._data[item]
 
-    def _probe_plateau_work(n_zeros: int) -> tuple[bool, int]:
-        from tensile_kb.domain.mechanics import _detect_confirmed_fracture_index
+    def _probe_plateau_work(n_cycles: int) -> tuple[bool, int]:
+        from tensile_kb.domain.mechanics import _detect_candidate_fracture_collapse_index
 
-        eps = [float(i) * 1e-4 for i in range(n_zeros + 3)]
-        sig = [0.0, 100.0, *([0.0] * n_zeros), 30.0]
+        # 多次进出低载区（10 -> 0 产生 n_cycles 个独立低载入口），末尾再明显重载至 30 MPa：
+        # 单独锁住后缀扫描必须为 O(N)，若退化为逐候选扫描则会呈 O(N^2) 增长。
+        sig = [0.0, 100.0]
+        for _ in range(n_cycles):
+            sig.extend([10.0, 0.0])
+        sig.append(30.0)
+        eps = [float(i) * 1e-4 for i in range(len(sig))]
         tracked_sig = _CountingSeq(sig)
-        idx = _detect_confirmed_fracture_index(eps, tracked_sig, 100.0)
-        out = compute_engineering_static_toughness(eps, sig)
+        idx = _detect_candidate_fracture_collapse_index(eps, tracked_sig, 100.0)
+        out = compute_engineering_static_toughness(eps, sig, fracture_confirmed=True)
         assert idx is None and out.fracture_drop_observed is False
         return out.fracture_drop_observed, tracked_sig.reads
 
-    frac_small, reads_small = _probe_plateau_work(200)
-    frac_large, reads_large = _probe_plateau_work(2000)
+    frac_small, reads_small = _probe_plateau_work(100)
+    frac_large, reads_large = _probe_plateau_work(1000)
     assert frac_small is False and frac_large is False
-    # 若为二次复杂度，点数扩大 ~10 倍会导致读取扩大 ~100 倍；线性实现应接近 ~10 倍（远小于 20 倍）
+    # 点数扩大 ~10 倍：O(N) 实现读取数扩大 ~10 倍，若退化为 O(N^2) 会扩大 ~100 倍
     assert reads_large < reads_small * 15
 
     # 旧版仅区间能量格式（使用 static_toughness_strain_span 回退）：同时核对旧上界，拒绝显式 null 或错上界
@@ -404,6 +429,31 @@ def test_rule3_static_toughness_computation_ringing_and_contract_bounds() -> Non
                     "static_toughness_mj_m3": 9.0,
                     "static_toughness_strain_span": 0.05,
                     "static_toughness_peak_stress_clamped_mpa": 200.0,
+                },
+            )
+        )
+
+    # 非纯标距应变通道（crosshead / unknown / mixed）禁止在 CurveRecordContract 中声明材料静力韧度
+    for non_gauge in (StrainMethod.CROSSHEAD_DISPLACEMENT, StrainMethod.UNKNOWN, StrainMethod.MIXED):
+        with pytest.raises(ValidationError, match="非纯标距应变通道"):
+            CurveRecordContract(
+                **_make_curve_base(
+                    strain_method=non_gauge,
+                    peak_stress_mpa=100.0,
+                    feature_params={
+                        "static_toughness_mj_m3": 1.5,
+                        "static_toughness_strain_span": 0.02,
+                    },
+                )
+            )
+        # 同来源仅声明区间/表观能量则合法放行
+        CurveRecordContract(
+            **_make_curve_base(
+                strain_method=non_gauge,
+                peak_stress_mpa=100.0,
+                feature_params={
+                    "recorded_interval_energy_mj_m3": 1.5,
+                    "recorded_interval_strain_span": 0.02,
                 },
             )
         )
@@ -660,9 +710,10 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
             ]
         return db, curve, exp, flags
 
-    # 1) 金属正常断裂曲线（退火纯铜：E=115000 MPa, sigma_y~46 MPa, ratio~4e-4，尾部跌零断裂）-> 0 flag、写静力韧度且可换算真应力
+    # 1) 金属正常断裂曲线（退火纯铜：E=115000 MPa, sigma_y~46 MPa, ratio~4e-4，确认断裂）-> 0 flag、写静力韧度且可换算真应力
     metal_cfg = yaml.safe_load(METAL_CFG.read_bytes())
     metal_cfg["extraction"]["strain_range"] = [0.0001, 0.0003]
+    metal_cfg["extraction"]["fracture_confirmed"] = True
     copper_csv = (
         "strain,stress\n"
         "0.00010,11.5\n"
@@ -733,8 +784,11 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     # 1c) 纯预颈缩截断金属曲线（仍在上升未拉断）：
     # - 标记 eligible_full_curve_pre_necking（dic_2d / extensometer 通过；crosshead/unknown/mixed 拒绝）
     # - 绝不写 static_toughness_mj_m3，仅记 recorded_interval_energy_mj_m3
+    fractured_metal_cfg = yaml.safe_load(METAL_CFG.read_bytes())
+    fractured_metal_cfg["extraction"]["strain_range"] = None
+    fractured_metal_cfg["extraction"]["fracture_confirmed"] = True
     pre_csv = "strain,stress\n0.0,0.0\n0.02,220.0\n0.05,340.0\n0.10,420.0\n"
-    _, curve_pre, _, _ = _run_curve(backstep_metal_cfg, pre_csv, "metal_pre_only")
+    _, curve_pre, _, _ = _run_curve(fractured_metal_cfg, pre_csv, "metal_pre_only")
     params_pre = json.loads(curve_pre["feature_params_json"])
     assert params_pre["true_stress_conversion_eligible"] is True
     assert params_pre["true_stress_conversion_reason"] == "eligible_full_curve_pre_necking"
@@ -744,10 +798,13 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     assert params_pre["static_toughness_skip_reason"] == "no_confirmed_fracture_boundary"
     assert params_pre["recorded_interval_energy_mj_m3"] == pytest.approx(29.6)
 
-    # 1c-ii) 入库回归：完整试样弹性加载-卸载 [0, 0.001, 0] / [0, 200, 0] 只写区间能量 0.1，不写静力韧度；
-    # 断后追加正偏置尾段 (1.0, 5) 只改变区间能量（1.5 -> 3.95），不改变静力韧度（恒为 1.5）。
+    # 1c-ii) 入库回归：
+    # - 完整试样弹性加载-卸载 [0, 0.001, 0] / [0, 200, 0] 只写区间能量 0.1，不写静力韧度；
+    # - 恒应变松弛 [0, 0.01, 0.02, 0.02, 0.02, 0.02] / [0, 100, 100, 50, 10, 4] 无独立断裂证据时不写静力韧度；
+    # - 确认断裂曲线追加残余正偏置尾段 (1.0, 5) 只改变区间能量（1.5 -> 3.95），不改变静力韧度（恒为 1.5）；
+    # - 同一断裂曲线跨五种 strain_method：仅 extensometer / dic_2d 写材料静力韧度，非纯标距只写区间/表观能量。
     _, curve_el_un, _, _ = _run_curve(
-        backstep_metal_cfg,
+        fractured_metal_cfg,
         "strain,stress\n0.0,0.0\n0.001,200.0\n0.0,0.0\n",
         "elastic_unload_intact",
     )
@@ -755,8 +812,18 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     assert "static_toughness_mj_m3" not in p_eu
     assert p_eu["recorded_interval_energy_mj_m3"] == pytest.approx(0.1)
 
+    _, curve_relax, _, _ = _run_curve(
+        backstep_metal_cfg,  # fracture_confirmed 默认 False
+        "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,50.0\n0.02,10.0\n0.02,4.0\n",
+        "const_strain_relaxation",
+    )
+    p_rx = json.loads(curve_relax["feature_params_json"])
+    assert "static_toughness_mj_m3" not in p_rx
+    assert p_rx["static_toughness_skip_reason"] == "fracture_unconfirmed"
+    assert p_rx["recorded_interval_energy_mj_m3"] == pytest.approx(1.5)
+
     _, curve_ft, _, _ = _run_curve(
-        backstep_metal_cfg,
+        fractured_metal_cfg,
         "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,0.0\n1.0,5.0\n",
         "fractured_with_bias_tail",
     )
@@ -764,10 +831,33 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     assert p_ft["static_toughness_mj_m3"] == pytest.approx(1.5)
     assert p_ft["recorded_interval_energy_mj_m3"] == pytest.approx(3.95)
 
+    frac_5_csv = "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,0.0\n"
+    for sm, expect_ut in (
+        ("extensometer", True),
+        ("dic_2d", True),
+        ("crosshead_displacement", False),
+        ("unknown", False),
+        ("mixed", False),
+    ):
+        sm_ut_cfg = yaml.safe_load(METAL_CFG.read_bytes())
+        sm_ut_cfg["strain_method"] = sm
+        sm_ut_cfg["extraction"]["strain_range"] = None
+        sm_ut_cfg["extraction"]["fracture_confirmed"] = True
+        _, c_sm_ut, _, _ = _run_curve(sm_ut_cfg, frac_5_csv, f"toughness_sm_{sm}")
+        p_sm_ut = json.loads(c_sm_ut["feature_params_json"])
+        assert p_sm_ut["recorded_interval_energy_mj_m3"] == pytest.approx(1.5)
+        if expect_ut:
+            assert p_sm_ut["static_toughness_mj_m3"] == pytest.approx(1.5)
+            assert p_sm_ut["energy_integral_is_apparent_crosshead"] is False
+        else:
+            assert "static_toughness_mj_m3" not in p_sm_ut
+            assert p_sm_ut["energy_integral_is_apparent_crosshead"] is True
+            assert p_sm_ut["static_toughness_skip_reason"] == "strain_method_not_pure_gauge"
+
     # 1c-iii) 峰后回退卸载至零后追加重复零载平台（ε=[0, 0.10, 0.20, 0.1985, 0.1985], σ=[0, 400, 300, 0, 0]）：
     # 必须保留 55 MJ/m^3 区间能量且绝不写成静力韧度
     _, curve_un_plat, _, _ = _run_curve(
-        backstep_metal_cfg,
+        fractured_metal_cfg,
         "strain,stress\n0.0,0.0\n0.10,400.0\n0.20,300.0\n0.1985,0.0\n0.1985,0.0\n",
         "unload_then_zero_plateau",
     )
@@ -778,7 +868,7 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     # 1c-iv) 退化断裂前缀（从峰值起垂直跌零 ε=[0.02, 0.02, 0.04], σ=[100, 0, 5]）：
     # 批次成功、保留 0.05 MJ/m^3 区间能量、省略 static_toughness_mj_m3
     _, curve_deg_pre, _, _ = _run_curve(
-        backstep_metal_cfg,
+        fractured_metal_cfg,
         "strain,stress\n0.02,100.0\n0.02,0.0\n0.04,5.0\n",
         "degenerate_pre_fracture_prefix",
     )
@@ -794,7 +884,7 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     mix_in.mkdir(parents=True)
     mix_cfg = mix_sub / "cfg.yaml"
     mix_db = mix_sub / "kb.db"
-    mix_cfg.write_text(yaml.safe_dump(backstep_metal_cfg), encoding="utf-8")
+    mix_cfg.write_text(yaml.safe_dump(fractured_metal_cfg), encoding="utf-8")
     (mix_in / "normal.csv").write_text(
         "strain,stress\n0.0,0.0\n0.01,100.0\n0.02,100.0\n0.02,0.0\n", encoding="utf-8"
     )
@@ -1151,7 +1241,8 @@ def test_audit_catches_scalar_and_curve_toughness_violations_and_surfaces_soft_w
         assert bad_cid in failed_map["curve_toughness_bounds"]
     assert failed_map["curve_toughness_bounds"].endswith("(+1 more)")
 
-    # 单独删除其余违背曲线，确认 c_null_ut 独立触发 curve_toughness_bounds 失败
+    # 单独删除其余违背曲线，确认 c_null_ut 独立触发 curve_toughness_bounds 失败；
+    # 再验证审计同样拦截非纯标距应变通道落盘的 static_toughness_mj_m3
     with sqlite_session(db) as conn:
         conn.execute(
             "DELETE FROM curve_records WHERE curve_id IN ('c_bad_ut', 'c_conflict_peak', 'c_empty_col', 'c_null_jpeak')"
@@ -1159,6 +1250,20 @@ def test_audit_catches_scalar_and_curve_toughness_violations_and_surfaces_soft_w
     rep_null_only = run_audit(db, results_dir=empty_res)
     null_detail = next(c.detail for c in rep_null_only.checks if c.name == "curve_toughness_bounds")
     assert "c_null_ut" in null_detail and "null" in null_detail
+
+    with sqlite_session(db) as conn:
+        conn.execute("DELETE FROM curve_records WHERE curve_id='c_null_ut'")
+        conn.execute(
+            """
+            UPDATE curve_records
+               SET feature_params_json='{"static_toughness_mj_m3": 1.5, "static_toughness_strain_span": 0.05}'
+             WHERE curve_id='c_legacy'
+            """
+        )
+    rep_non_gauge = run_audit(db, results_dir=empty_res)
+    assert not rep_non_gauge.passed
+    ng_detail = next(c.detail for c in rep_non_gauge.checks if c.name == "curve_toughness_bounds")
+    assert "c_legacy" in ng_detail and "非纯标距应变通道" in ng_detail
 
     # 流式审计样本上限：插入 5 条额外违背标量（累计 8 条错误发现）-> 仅展示 5 条且后缀为 (+3 more)
     with sqlite_session(db) as conn:
@@ -1277,7 +1382,9 @@ def test_v1_to_v2_upgrade_recomputes_replaces_stale_auto_flags_and_preserves_hum
     inputs.mkdir()
     db = tmp_path / "upgrade.db"
     cfg_path = tmp_path / "peek.yaml"
-    cfg_path.write_bytes(PEEK_CFG.read_bytes())
+    peek_up_cfg = yaml.safe_load(PEEK_CFG.read_bytes())
+    peek_up_cfg["extraction"]["fracture_confirmed"] = True
+    cfg_path.write_text(yaml.safe_dump(peek_up_cfg), encoding="utf-8")
     fractured_curve = (
         "strain,stress\n"
         "0.0005,1.75\n0.0010,3.50\n0.0015,5.25\n0.0020,7.00\n0.0025,8.75\n"
@@ -1412,7 +1519,9 @@ def test_v1_to_v2_upgrade_protects_approved_kg_assertion_until_explicit_opt_in(
     inputs.mkdir()
     db = tmp_path / "kg_upgrade.db"
     cfg_path = tmp_path / "peek.yaml"
-    cfg_path.write_bytes(PEEK_CFG.read_bytes())
+    peek_up_cfg = yaml.safe_load(PEEK_CFG.read_bytes())
+    peek_up_cfg["extraction"]["fracture_confirmed"] = True
+    cfg_path.write_text(yaml.safe_dump(peek_up_cfg), encoding="utf-8")
     (inputs / "k1.csv").write_text(
         "strain,stress\n"
         "0.0005,1.75\n0.0010,3.50\n0.0015,5.25\n0.0020,7.00\n0.0025,8.75\n"

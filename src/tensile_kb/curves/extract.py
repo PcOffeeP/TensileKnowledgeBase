@@ -144,13 +144,20 @@ def extract_curve_features(rows, cfg):
     peak = int(np.argmax(stress_signal))
     features.update(peak_stress_mpa=stress_signal[peak], strain_at_peak=rows[peak].get("strain"))
 
-    # 规则 3：仅限 engineering 应力口径计算能量积分；仅在存在非卸载确认断裂坍塌时在断裂点截断写入
-    # static_toughness_mj_m3，整段记录积分单独写入 recorded_interval_energy_mj_m3。
+    # 规则 3：仅限 engineering 应力口径计算能量积分；材料静力韧度 static_toughness_mj_m3 仅在
+    # 纯标距应变通道（dic_2d/extensometer）且具备独立断裂确认（fracture_confirmed=True）与非卸载失载点时
+    # 在断裂边界截断写入；其余情况仅保留明确标注的区间/表观能量 recorded_interval_energy_mj_m3。
     if cfg.stress_convention == "engineering" and has_strain:
         paired_strain = [r["strain"] for r in rows if "strain" in r and "stress_mpa" in r]
         paired_stress = [r["stress_mpa"] for r in rows if "strain" in r and "stress_mpa" in r]
         if len(paired_strain) >= 2:
-            toughness = compute_engineering_static_toughness(paired_strain, paired_stress)
+            is_pure_gauge = str(cfg.strain_method) in GAUGE_STRAIN_METHODS
+            fracture_confirmed = bool(getattr(cfg.extraction, "fracture_confirmed", False))
+            toughness = compute_engineering_static_toughness(
+                paired_strain,
+                paired_stress,
+                fracture_confirmed=fracture_confirmed and is_pure_gauge,
+            )
             params.update(
                 static_toughness_method=toughness.method,
                 static_toughness_strain_span=toughness.strain_span,
@@ -158,6 +165,7 @@ def extract_curve_features(rows, cfg):
                 static_toughness_peak_stress_clamped_mpa=toughness.peak_stress_clamped_mpa,
                 static_toughness_backstep_points_skipped=toughness.skipped_backstep_points,
                 static_toughness_fracture_drop_observed=toughness.fracture_drop_observed,
+                energy_integral_is_apparent_crosshead=not is_pure_gauge,
             )
             if toughness.recorded_interval_energy_mj_m3 is not None:
                 params.update(
@@ -170,6 +178,8 @@ def extract_curve_features(rows, cfg):
                     static_toughness_upper_bound_mj_m3=toughness.upper_bound_mj_m3,
                     static_toughness_fracture_index=toughness.fracture_index,
                 )
+            elif not is_pure_gauge and toughness.recorded_interval_energy_mj_m3 is not None:
+                params["static_toughness_skip_reason"] = "strain_method_not_pure_gauge"
             else:
                 params["static_toughness_skip_reason"] = toughness.skip_reason
 

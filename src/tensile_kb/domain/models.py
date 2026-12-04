@@ -290,6 +290,7 @@ class CurveRecordContract(ContractBase):
             self.stress_convention,
             self.feature_params,
             peak_stress_mpa=self.peak_stress_mpa,
+            strain_method=self.strain_method,
         )
         if toughness_errors:
             raise ValueError("; ".join(toughness_errors))

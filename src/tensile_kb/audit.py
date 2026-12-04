@@ -328,11 +328,17 @@ def _curve_toughness_check(conn) -> AuditCheck:
     total = 0
     try:
         cursor = conn.execute(
-            "SELECT curve_id, stress_convention, peak_stress_mpa, feature_params_json "
+            "SELECT curve_id, stress_convention, strain_method, peak_stress_mpa, feature_params_json "
             "FROM curve_records ORDER BY curve_id"
         )
         for row in cursor:
-            cid, stress_conv, peak_stress, raw_json = row[0], row[1], row[2], row[3]
+            cid, stress_conv, strain_method, peak_stress, raw_json = (
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+            )
             try:
                 params = json.loads(raw_json)
                 if not isinstance(params, dict):
@@ -343,7 +349,7 @@ def _curve_toughness_check(conn) -> AuditCheck:
                     samples.append(f"{cid}: invalid feature_params_json ({exc})")
                 continue
             for msg in validate_curve_feature_params_toughness(
-                stress_conv, params, peak_stress_mpa=peak_stress
+                stress_conv, params, peak_stress_mpa=peak_stress, strain_method=strain_method
             ):
                 total += 1
                 if len(samples) < 5:

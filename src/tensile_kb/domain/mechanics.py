@@ -657,7 +657,7 @@ def _integrate_forward_strain_energy(
     return area, skipped
 
 
-def _detect_confirmed_fracture_index(
+def _detect_candidate_fracture_collapse_index(
     eps_vals: Sequence[float],
     sig_clamped: Sequence[float],
     rm: float,
@@ -665,7 +665,7 @@ def _detect_confirmed_fracture_index(
     floor_ratio: float = FRACTURE_COLLAPSE_FLOOR_RATIO,
     reload_reject_ratio: float = FRACTURE_RELOAD_REJECT_RATIO,
 ) -> int | None:
-    """线性 O(N) 定位首个非卸载的峰后完全断裂坍塌点.
+    """线性 O(N) 定位首个非卸载的峰后候选失载坍塌点（仅作候选信号，需配合独立断裂证据）.
 
     判定要求：
     1. 仅在应力首次由上方跌入低载区（`sig[i-1] > floor` 且 `sig[i] <= floor`）时检查，
@@ -705,6 +705,7 @@ def compute_engineering_static_toughness(
     strains: Sequence[float],
     stresses_mpa: Sequence[float],
     *,
+    fracture_confirmed: bool = False,
     fracture_floor_ratio: float = FRACTURE_COLLAPSE_FLOOR_RATIO,
 ) -> StaticToughnessResult:
     """规则 3：计算工程应力-应变曲线区间能量积分与静力韧度 U_T 并强制核验数学上下界.
@@ -715,9 +716,10 @@ def compute_engineering_static_toughness(
        卸载回退跳过，重新越过前沿时按实际重载线段线性插值积分；
     3. 若全记录无有效前进加载面积（`full_area <= 0`，如全程反向卸载），返回能量不可用及明确
        跳过原因 `no_forward_loading_area`，不中止整批导入；否则核验并记录 `recorded_interval_energy_mj_m3`；
-    4. 仅在峰后非卸载方向首次失载（`sigma_+ <= fracture_floor_ratio * R_m` 且后续无明显重载）
-       且断裂前段具备正应变跨度与正加载面积时，在确认断裂点截断写入 `toughness_mj_m3`；
-       退化断裂前缀（如从峰值直接垂直跌零）保留有效区间能量并省略 `toughness_mj_m3`。
+    4. 仅在存在**独立断裂证据**（`fracture_confirmed=True`）、峰后非卸载方向首次失载
+       （`sigma_+ <= fracture_floor_ratio * R_m` 且后续无明显重载）且断裂前段具备正应变跨度与
+       正加载面积时，在确认断裂点截断写入 `toughness_mj_m3`；无独立断裂证据（如恒应变松弛）或
+       退化断裂前缀仅保留 `recorded_interval_energy_mj_m3` 并省略 `toughness_mj_m3`。
     """
     if len(strains) != len(stresses_mpa) or len(strains) < 2:
         raise ValueError("计算静力韧度需要长度一致且不少于 2 个点的应变与应力序列")
@@ -769,12 +771,27 @@ def compute_engineering_static_toughness(
         )
     validate_engineering_static_toughness(full_area, rm, full_strain_span)
 
-    fracture_idx = _detect_confirmed_fracture_index(
+    candidate_idx = _detect_candidate_fracture_collapse_index(
         eps_vals, sig_clamped, rm, floor_ratio=fracture_floor_ratio
     )
-    if fracture_idx is not None:
-        frac_eps = eps_vals[: fracture_idx + 1]
-        frac_sig = sig_clamped[: fracture_idx + 1]
+    if not fracture_confirmed:
+        return StaticToughnessResult(
+            toughness_mj_m3=None,
+            recorded_interval_energy_mj_m3=full_area,
+            upper_bound_mj_m3=None,
+            recorded_interval_upper_bound_mj_m3=rm * full_strain_span,
+            peak_stress_clamped_mpa=rm,
+            strain_span=full_strain_span,
+            recorded_interval_strain_span=full_strain_span,
+            skipped_backstep_points=skipped,
+            fracture_drop_observed=candidate_idx is not None,
+            fracture_index=candidate_idx,
+            skip_reason="fracture_unconfirmed",
+        )
+
+    if candidate_idx is not None:
+        frac_eps = eps_vals[: candidate_idx + 1]
+        frac_sig = sig_clamped[: candidate_idx + 1]
         frac_span = max(frac_eps) - min(frac_eps)
         frac_area, _ = _integrate_forward_strain_energy(frac_eps, frac_sig)
         if frac_span <= 0.0 or frac_area <= 0.0:
@@ -788,7 +805,7 @@ def compute_engineering_static_toughness(
                 recorded_interval_strain_span=full_strain_span,
                 skipped_backstep_points=skipped,
                 fracture_drop_observed=True,
-                fracture_index=fracture_idx,
+                fracture_index=candidate_idx,
                 skip_reason="degenerate_pre_fracture_loading_segment",
             )
         validate_engineering_static_toughness(frac_area, rm, frac_span)
@@ -802,7 +819,7 @@ def compute_engineering_static_toughness(
             recorded_interval_strain_span=full_strain_span,
             skipped_backstep_points=skipped,
             fracture_drop_observed=True,
-            fracture_index=fracture_idx,
+            fracture_index=candidate_idx,
             skip_reason=None,
         )
 
@@ -826,12 +843,14 @@ def validate_curve_feature_params_toughness(
     feature_params: Mapping[str, Any],
     *,
     peak_stress_mpa: float | None = None,
+    strain_method: str | StrainMethod | None = None,
 ) -> list[str]:
     """规则 3：校验已落盘或待入库 `feature_params` 中的工程静力韧度/区间积分字段合法性.
 
     - 非 `engineering` 口径（`true` / `load_only` / `unknown`）直接放行，绝不误套工程上界；
     - 未包含 `static_toughness_mj_m3` 与 `recorded_interval_energy_mj_m3`（历史记录）不误报；
     - 任一能量键显式为 `None` 视为非法值拦截；
+    - `static_toughness_mj_m3` 仅允许在纯标距应变（`dic_2d` / `extensometer`）下声明；
     - 当曲线记录本身具有 `peak_stress_mpa` 时以曲线列为准，并核对 JSON 内冗余峰值不得冲突。
     """
     if str(stress_convention) != StressConvention.ENGINEERING:
@@ -845,6 +864,13 @@ def validate_curve_feature_params_toughness(
         return ["规则 3：static_toughness_mj_m3 不可显式为空值 (null)"]
     if has_interval and feature_params["recorded_interval_energy_mj_m3"] is None:
         return ["规则 3：recorded_interval_energy_mj_m3 不可显式为空值 (null)"]
+    if has_ut and strain_method is not None and str(strain_method) not in GAUGE_STRAIN_METHODS:
+        return [
+            (
+                f"规则 3：非纯标距应变通道（strain_method={strain_method!r}）禁止落盘材料静力韧度 "
+                "static_toughness_mj_m3，仅允许保留表观/区间能量"
+            )
+        ]
 
     if peak_stress_mpa is None:
         return ["规则 3：声明工程能量/静力韧度字段时曲线列 peak_stress_mpa 不可为空"]
