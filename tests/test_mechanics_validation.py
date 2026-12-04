@@ -265,10 +265,42 @@ def test_rule3_static_toughness_computation_ringing_and_contract_bounds() -> Non
                 },
             )
         )
-    # 显式 null 不可冒充历史缺字段
+    # 省略冗余 JSON 峰值字段但列 peak_stress_mpa 存在时允许通过
+    CurveRecordContract(
+        **_make_curve_base(
+            peak_stress_mpa=100.0,
+            feature_params={
+                "static_toughness_mj_m3": 4.0,
+                "static_toughness_strain_span": 0.05,
+            },
+        )
+    )
+    # 显式 null（韧度或 JSON 峰值）与空列 peak_stress_mpa 均不可通过
     with pytest.raises(ValidationError, match="null"):
         CurveRecordContract(
             **_make_curve_base(feature_params={"static_toughness_mj_m3": None})
+        )
+    with pytest.raises(ValidationError, match="null"):
+        CurveRecordContract(
+            **_make_curve_base(
+                peak_stress_mpa=100.0,
+                feature_params={
+                    "static_toughness_mj_m3": 4.0,
+                    "static_toughness_strain_span": 0.05,
+                    "static_toughness_peak_stress_clamped_mpa": None,
+                },
+            )
+        )
+    with pytest.raises(ValidationError, match="peak_stress_mpa"):
+        CurveRecordContract(
+            **_make_curve_base(
+                peak_stress_mpa=None,
+                feature_params={
+                    "static_toughness_mj_m3": 9.0,
+                    "static_toughness_strain_span": 0.05,
+                    "static_toughness_peak_stress_clamped_mpa": 200.0,
+                },
+            )
         )
 
     # true 与 load_only 口径绝不误套工程上界
@@ -353,8 +385,8 @@ def test_rule4_pre_necking_true_stress_strain_conversion_guard() -> None:
                 material_class="金属",
             )
 
-    # 非金属及非精确 '金属' 标签（高分子/复材/陶瓷/metal）稳定拒绝
-    for non_metal in ("高分子", "复材", "陶瓷", "metal"):
+    # 非金属及非精确 '金属' 标签（高分子/复材/陶瓷/metal/带空白 ' 金属 '）稳定拒绝
+    for non_metal in ("高分子", "复材", "陶瓷", "metal", " 金属 "):
         with pytest.raises(ValueError, match="致密金属"):
             convert_engineering_to_true_pre_necking(
                 strains,
@@ -494,6 +526,24 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     db_cu, curve_cu, exp_cu, flags_cu = _run_curve(metal_cfg, copper_csv, "copper")
     params_cu = json.loads(curve_cu["feature_params_json"])
     assert params_cu["true_stress_conversion_eligible"] is True
+    assert params_cu["true_stress_conversion_reason"] == "eligible_pre_necking_prefix_up_to_peak_index"
+    assert params_cu["true_stress_conversion_pre_necking_end_index"] == 7
+    assert params_cu["true_stress_conversion_max_strain"] == pytest.approx(0.15)
+    # 含峰后点的全曲线被换算器拒绝，按记录的前缀边界切片后可精确换算
+    cu_eps = [0.00010, 0.00015, 0.00020, 0.00025, 0.00030, 0.00240, 0.05000, 0.15000, 0.20000]
+    cu_sig = [11.5, 17.25, 23.0, 28.75, 34.5, 46.0, 150.0, 210.0, 160.0]
+    with pytest.raises(ValueError, match="颈缩起始点"):
+        convert_engineering_to_true_pre_necking(
+            cu_eps, cu_sig, stress_convention="engineering", material_class="金属"
+        )
+    end_idx = params_cu["true_stress_conversion_pre_necking_end_index"]
+    cu_prefix = convert_engineering_to_true_pre_necking(
+        cu_eps[: end_idx + 1],
+        cu_sig[: end_idx + 1],
+        stress_convention="engineering",
+        material_class="金属",
+    )
+    assert cu_prefix.peak_strain == pytest.approx(0.15)
     assert params_cu["static_toughness_mj_m3"] > 0
     assert params_cu["yield_to_modulus_status"] == "ok"
     assert params_cu["yield_to_modulus_stress_source"] == "offset_yield_02_mpa"
@@ -501,6 +551,30 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     assert flags_cu == []
     assert exp_cu["auto_review_status"] == "pass_preliminary"
     assert run_audit(db_cu, results_dir=tmp_path / "empty_res").passed
+
+    # 1b) 峰前含回退应变超过峰值应变的金属曲线：[0, 0.08, 0.05] / [0, 100, 110]
+    # 提取器适用性标记必须与换算守卫保持一致（均为 False / 拒绝）
+    backstep_metal_cfg = yaml.safe_load(METAL_CFG.read_bytes())
+    backstep_metal_cfg["extraction"]["strain_range"] = None
+    _, curve_bm, _, _ = _run_curve(
+        backstep_metal_cfg, "strain,stress\n0.0,0.0\n0.08,100.0\n0.05,110.0\n", "metal_backstep_peak"
+    )
+    params_bm = json.loads(curve_bm["feature_params_json"])
+    assert params_bm["true_stress_conversion_eligible"] is False
+    assert params_bm["true_stress_conversion_reason"] == "pre_necking_strain_exceeds_peak_strain"
+    with pytest.raises(ValueError, match="颈缩起始点"):
+        convert_engineering_to_true_pre_necking(
+            [0.0, 0.08, 0.05], [0.0, 100.0, 110.0], stress_convention="engineering", material_class="金属"
+        )
+
+    # 1c) 纯预颈缩金属曲线：标记 eligible_full_curve_pre_necking 且全序列直接换算成功
+    _, curve_pre, _, _ = _run_curve(
+        backstep_metal_cfg, "strain,stress\n0.0,0.0\n0.02,220.0\n0.05,340.0\n0.10,420.0\n", "metal_pre_only"
+    )
+    params_pre = json.loads(curve_pre["feature_params_json"])
+    assert params_pre["true_stress_conversion_eligible"] is True
+    assert params_pre["true_stress_conversion_reason"] == "eligible_full_curve_pre_necking"
+    assert params_pre["true_stress_conversion_pre_necking_end_index"] == 3
 
     # 2) 曲线侧存在真实 0.2% 偏置屈服点的高危单位错位（百分数应变误当小数导入，ratio > 0.5）
     # -> 写入 auto_flag (绝不阻断入库、绝不写 human_verdict) 且 auto_review_status='review_required'
@@ -539,6 +613,19 @@ def test_curve_ingest_toughness_true_eligibility_and_rule5_soft_flags(tmp_path: 
     assert params_bp["yield_to_modulus_skip_reason"] == "no_offset_yield_detected"
     assert "yield_to_modulus_ratio" not in params_bp
     assert flags_bp == [] and exp_bp["auto_review_status"] == "pass_preliminary"
+
+    # 2b-ii) 恒应变垂直应力跌落 (0.60, 6.0) -> (0.60, 5.9) -> (0.70, 7.0) 严禁误判为 0.2% 偏置屈服
+    const_strain_drop_csv = (
+        "strain,stress\n"
+        "0.05,0.5\n0.10,1.0\n0.15,1.5\n0.20,2.0\n0.25,2.5\n0.60,6.0\n0.60,5.9\n0.70,7.0\n"
+    )
+    _, curve_csd, exp_csd, flags_csd = _run_curve(
+        brittle_poly_cfg, const_strain_drop_csv, "const_strain_drop"
+    )
+    params_csd = json.loads(curve_csd["feature_params_json"])
+    assert params_csd["yield_to_modulus_skip_reason"] == "no_offset_yield_detected"
+    assert "offset_yield_02_mpa" not in params_csd
+    assert flags_csd == [] and exp_csd["auto_review_status"] == "pass_preliminary"
 
     # 2c) strain_method='mixed'（线性段来源不明）必须跳过规则 5；含 ε <= -1 的金属曲线标为不可真应变换算
     mixed_cfg = yaml.safe_load(PEEK_CFG.read_bytes())
@@ -698,14 +785,17 @@ def test_audit_catches_scalar_and_curve_toughness_violations_and_surfaces_soft_w
     assert "sb_soft: yield_to_modulus_out_of_window" in soft_check.detail
 
     # 注入违背规则 1/2 的标量记录、含超大整数 10**309 的标量记录、显式横梁标量记录，
-    # 以及违背规则 3（超界 / 峰值冲突 / 显式 null）的工程曲线记录
+    # 以及违背规则 3（超界 / 峰值冲突 / 显式 null / 空列 peak_stress_mpa / 合法省略冗余 JSON 峰值）的工程曲线记录
     with sqlite_session(db) as conn:
         conn.execute(
             """
             INSERT INTO experiment_records(record_id, dataset_id, batch_id, source_record_id,
                 data_modality, origin, material_class, strain_method) VALUES
                 ('rec_eng_conflict', 'ds_c', 'b_c', 'conflict.csv', 'public_curve_only', 'public_dataset', '金属', 'extensometer'),
-                ('rec_eng_null', 'ds_c', 'b_c', 'null.csv', 'public_curve_only', 'public_dataset', '金属', 'extensometer')
+                ('rec_eng_null', 'ds_c', 'b_c', 'null.csv', 'public_curve_only', 'public_dataset', '金属', 'extensometer'),
+                ('rec_eng_null_jpeak', 'ds_c', 'b_c', 'null_jp.csv', 'public_curve_only', 'public_dataset', '金属', 'extensometer'),
+                ('rec_eng_empty_col', 'ds_c', 'b_c', 'empty_col.csv', 'public_curve_only', 'public_dataset', '金属', 'extensometer'),
+                ('rec_eng_omit_jpeak', 'ds_c', 'b_c', 'omit_jp.csv', 'public_curve_only', 'public_dataset', '金属', 'extensometer')
             """
         )
         conn.execute(
@@ -738,9 +828,18 @@ def test_audit_catches_scalar_and_curve_toughness_violations_and_surfaces_soft_w
                  '{"static_toughness_mj_m3": 9.0, "static_toughness_strain_span": 0.05, "static_toughness_peak_stress_clamped_mpa": 200.0}'),
                 ('c_null_ut', 'rec_eng_null', 'public_curve_only', 'null.csv', ?, 50,
                  'engineering', 'extensometer', 100.0, 'curve_extract_v2',
-                 '{"static_toughness_mj_m3": null}')
+                 '{"static_toughness_mj_m3": null}'),
+                ('c_null_jpeak', 'rec_eng_null_jpeak', 'public_curve_only', 'null_jp.csv', ?, 50,
+                 'engineering', 'extensometer', 100.0, 'curve_extract_v2',
+                 '{"static_toughness_mj_m3": 4.0, "static_toughness_strain_span": 0.05, "static_toughness_peak_stress_clamped_mpa": null}'),
+                ('c_empty_col', 'rec_eng_empty_col', 'public_curve_only', 'empty_col.csv', ?, 50,
+                 'engineering', 'extensometer', NULL, 'curve_extract_v2',
+                 '{"static_toughness_mj_m3": 9.0, "static_toughness_strain_span": 0.05, "static_toughness_peak_stress_clamped_mpa": 200.0}'),
+                ('c_omit_jpeak_ok', 'rec_eng_omit_jpeak', 'public_curve_only', 'omit_jp.csv', ?, 50,
+                 'engineering', 'extensometer', 100.0, 'curve_extract_v2',
+                 '{"static_toughness_mj_m3": 4.0, "static_toughness_strain_span": 0.05}')
             """,
-            ("c" * 64, "d" * 64, "e" * 64),
+            ("c" * 64, "d" * 64, "e" * 64, "f" * 64, "1" * 64, "2" * 64),
         )
 
     rep_bad = run_audit(db, results_dir=empty_res)
@@ -751,9 +850,37 @@ def test_audit_catches_scalar_and_curve_toughness_violations_and_surfaces_soft_w
     assert "sb_overflow: invalid_metric_value" in failed_map["scalar_physics_constraints"]
     assert "sb_bad: yield_exceeds_tensile_strength" in failed_map["scalar_physics_constraints"]
     assert "sb_bad: reduction_of_area_out_of_bounds" in failed_map["scalar_physics_constraints"]
-    assert "c_bad_ut" in failed_map["curve_toughness_bounds"]
-    assert "c_conflict_peak" in failed_map["curve_toughness_bounds"]
-    assert "c_null_ut" in failed_map["curve_toughness_bounds"]
+    assert "c_omit_jpeak_ok" not in failed_map["curve_toughness_bounds"]
+    # c_conflict_peak 同时触发峰值冲突与韧度越界（2 条发现），累计 6 条发现 -> 展示前 5 条 + (+1 more)
+    for bad_cid in ("c_bad_ut", "c_conflict_peak", "c_empty_col", "c_null_jpeak"):
+        assert bad_cid in failed_map["curve_toughness_bounds"]
+    assert failed_map["curve_toughness_bounds"].endswith("(+1 more)")
+
+    # 单独删除其余违背曲线，确认 c_null_ut 独立触发 curve_toughness_bounds 失败
+    with sqlite_session(db) as conn:
+        conn.execute(
+            "DELETE FROM curve_records WHERE curve_id IN ('c_bad_ut', 'c_conflict_peak', 'c_empty_col', 'c_null_jpeak')"
+        )
+    rep_null_only = run_audit(db, results_dir=empty_res)
+    null_detail = next(c.detail for c in rep_null_only.checks if c.name == "curve_toughness_bounds")
+    assert "c_null_ut" in null_detail and "null" in null_detail
+
+    # 流式审计样本上限：插入 5 条额外违背标量（累计 8 条错误发现）-> 仅展示 5 条且后缀为 (+3 more)
+    with sqlite_session(db) as conn:
+        for i in range(5):
+            conn.execute(
+                """
+                INSERT INTO scalar_benchmarks(
+                    benchmark_id, dataset_id, batch_id, source_row_id, material_class,
+                    process_params_json, reported_metrics_json, raw_row_json
+                ) VALUES (?, 'ds_s', 'b_s', ?, '金属', '{"t":23}', '{"z_ratio":1.0}', '{}')
+                """,
+                (f"sb_extra_{i}", f"ex_{i}"),
+            )
+    rep_many = run_audit(db, results_dir=empty_res)
+    sc_detail = next(c.detail for c in rep_many.checks if c.name == "scalar_physics_constraints")
+    assert len(sc_detail.split("; ")) == 5
+    assert sc_detail.endswith("(+3 more)")
 
 
 def test_scalar_ingest_cli_blocks_hard_physics_violation_and_allows_soft_warning(
@@ -903,12 +1030,14 @@ def test_v1_to_v2_upgrade_recomputes_replaces_stale_auto_flags_and_preserves_hum
             """
             INSERT INTO validity_reviews(
                 review_id, record_id, entry_kind, flag_code, rule_version, rationale
-            ) VALUES ('old_v1_flag', ?, 'auto_flag', 'curve_low_linear_r2', 'curve_rules_v1', 'stale v1')
+            ) VALUES
+                ('old_v1_flag', ?, 'auto_flag', 'curve_low_linear_r2', 'curve_rules_v1', 'stale v1'),
+                ('other_ext_flag', ?, 'auto_flag', 'external_check', 'curve-rules-v1', 'independent rule')
             """,
-            (rid,),
+            (rid, rid),
         )
 
-    # 原样重跑：因 importer_version 升级，必须触发重算（非 no-op），补算韧度、清理旧 v1 标旗并保留人工结论
+    # 原样重跑：触发重算（非 no-op），仅清理白名单中的旧 curve_rules_v1，保留相似命名的独立标旗与人工裁决
     upgraded = json.loads(runner.invoke(app, args).output)
     assert not upgraded["skipped_noop"]
     with sqlite_session(db, readonly=True) as conn:
@@ -916,11 +1045,13 @@ def test_v1_to_v2_upgrade_recomputes_replaces_stale_auto_flags_and_preserves_hum
         assert curve["extractor_version"] == "curve_extract_v2"
         assert "static_toughness_mj_m3" in json.loads(curve["feature_params_json"])
         reviews = conn.execute(
-            "SELECT entry_kind, flag_code, rule_version, human_verdict FROM validity_reviews"
+            "SELECT review_id, entry_kind, flag_code, rule_version, human_verdict "
+            "FROM validity_reviews ORDER BY review_id"
         ).fetchall()
-        assert len(reviews) == 1
-        assert reviews[0]["entry_kind"] == "human_verdict"
-        assert reviews[0]["human_verdict"] == "valid"
+        assert {(r["entry_kind"], r["rule_version"], r["human_verdict"]) for r in reviews} == {
+            ("auto_flag", "curve-rules-v1", None),
+            ("human_verdict", None, "valid"),
+        }
 
     # 再次原样重跑（v2 -> v2）：命中 no-op
     again = json.loads(runner.invoke(app, args).output)

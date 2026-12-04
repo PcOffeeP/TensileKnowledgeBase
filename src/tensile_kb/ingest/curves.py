@@ -15,7 +15,12 @@ from tensile_kb.curves.channels import (
     render_normalized_channels_bytes,
     write_normalized_channels_atomic,
 )
-from tensile_kb.curves.extract import CURVE_RULE_VERSION, EXTRACTOR_VERSION, extract_curve_features
+from tensile_kb.curves.extract import (
+    CURVE_RULE_VERSION,
+    EXTRACTOR_VERSION,
+    MANAGED_CURVE_RULE_VERSIONS,
+    extract_curve_features,
+)
 from tensile_kb.datasets.config import CurveDatasetConfig
 from tensile_kb.db.connection import init_database, sqlite_session
 from tensile_kb.domain.models import (
@@ -271,10 +276,11 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                     curve,
                     ["feature_params", "slope_strain_range"],
                 )
+                rule_placeholders = ",".join("?" for _ in MANAGED_CURVE_RULE_VERSIONS)
                 conn.execute(
-                    "DELETE FROM validity_reviews WHERE record_id=? AND entry_kind='auto_flag' "
-                    "AND (rule_version=? OR rule_version LIKE 'curve_rules_%')",
-                    (rid, CURVE_RULE_VERSION),
+                    f"DELETE FROM validity_reviews WHERE record_id=? AND entry_kind='auto_flag' "
+                    f"AND rule_version IN ({rule_placeholders})",
+                    (rid, *MANAGED_CURVE_RULE_VERSIONS),
                 )
                 for code in flags:
                     review = ValidityReviewContract(

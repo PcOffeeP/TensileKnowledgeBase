@@ -205,8 +205,8 @@ def normalize_material_class(material_class: str | None) -> str | None:
 
 
 def is_dense_metal_label(material_class: str | None) -> bool:
-    """规则 4 严格标签校验：仅允许精确的致密金属大类标签 '金属'."""
-    return isinstance(material_class, str) and material_class.strip() == "金属"
+    """规则 4 严格标签校验：仅允许精确的致密金属大类标签 '金属'（不含前后空白或英文别名）."""
+    return isinstance(material_class, str) and material_class == "金属"
 
 
 def _finite_number(value: Any, *, field_name: str) -> float:
@@ -717,39 +717,36 @@ def validate_curve_feature_params_toughness(
         return ["规则 3：static_toughness_mj_m3 不可显式为空值 (null)"]
 
     errors: list[str] = []
+    has_json_peak = "static_toughness_peak_stress_clamped_mpa" in feature_params
     raw_json_peak = feature_params.get("static_toughness_peak_stress_clamped_mpa")
     raw_span = feature_params.get("static_toughness_strain_span")
+    has_json_upper = "static_toughness_upper_bound_mj_m3" in feature_params
     raw_upper = feature_params.get("static_toughness_upper_bound_mj_m3")
 
-    if raw_span is None or (peak_stress_mpa is None and raw_json_peak is None):
-        return [
-            (
-                "规则 3：声明 static_toughness_mj_m3 时必须同时提供 "
-                "static_toughness_strain_span 与峰值应力"
-                "（peak_stress_mpa 或 static_toughness_peak_stress_clamped_mpa）"
-            )
-        ]
+    if peak_stress_mpa is None:
+        return ["规则 3：声明 static_toughness_mj_m3 时曲线列 peak_stress_mpa 不可为空"]
+    if raw_span is None:
+        return ["规则 3：声明 static_toughness_mj_m3 时必须提供非空 static_toughness_strain_span"]
+    if has_json_peak and raw_json_peak is None:
+        return ["规则 3：static_toughness_peak_stress_clamped_mpa 不可显式为空值 (null)"]
+    if has_json_upper and raw_upper is None:
+        return ["规则 3：static_toughness_upper_bound_mj_m3 不可显式为空值 (null)"]
 
     try:
         u_t = _finite_number(raw_ut, field_name="static_toughness_mj_m3")
         span = _finite_number(raw_span, field_name="static_toughness_strain_span")
-        if peak_stress_mpa is not None:
-            rm = max(_finite_number(peak_stress_mpa, field_name="peak_stress_mpa"), 0.0)
-            if raw_json_peak is not None:
-                json_rm = _finite_number(
-                    raw_json_peak, field_name="static_toughness_peak_stress_clamped_mpa"
-                )
-                if abs(json_rm - rm) > max(1e-9, TOUGHNESS_UPPER_REL_TOL * max(1.0, rm)):
-                    errors.append(
-                        f"规则 3：feature_params 中的 static_toughness_peak_stress_clamped_mpa ({json_rm:.6g}) "
-                        f"与曲线列 peak_stress_mpa ({rm:.6g}) 冲突"
-                    )
-        else:
-            rm = _finite_number(
+        rm = max(_finite_number(peak_stress_mpa, field_name="peak_stress_mpa"), 0.0)
+        if has_json_peak:
+            json_rm = _finite_number(
                 raw_json_peak, field_name="static_toughness_peak_stress_clamped_mpa"
             )
+            if abs(json_rm - rm) > max(1e-9, TOUGHNESS_UPPER_REL_TOL * max(1.0, rm)):
+                errors.append(
+                    f"规则 3：feature_params 中的 static_toughness_peak_stress_clamped_mpa ({json_rm:.6g}) "
+                    f"与曲线列 peak_stress_mpa ({rm:.6g}) 冲突"
+                )
         validate_engineering_static_toughness(u_t, rm, span)
-        if raw_upper is not None:
+        if has_json_upper:
             upper = _finite_number(raw_upper, field_name="static_toughness_upper_bound_mj_m3")
             expected = rm * span
             if abs(upper - expected) > max(1e-9, TOUGHNESS_UPPER_REL_TOL * expected):
@@ -762,61 +759,13 @@ def validate_curve_feature_params_toughness(
     return errors
 
 
-def assess_true_stress_conversion_eligibility(
-    stress_convention: str | StressConvention,
-    material_class: str | None,
-    *,
-    has_strain: bool,
-    has_stress: bool,
-    strains: Sequence[float] | None = None,
-) -> tuple[bool, str]:
-    """规则 4：评估曲线是否满足体积守恒预颈缩真应力-真应变换算前提."""
-    conv = str(stress_convention)
-    if conv != StressConvention.ENGINEERING:
-        return (False, f"requires_engineering_stress_convention:{conv}")
-    if not is_dense_metal_label(material_class):
-        return (False, f"requires_dense_metal_material_class:{material_class or 'unknown'}")
-    if not (has_strain and has_stress):
-        return (False, "missing_strain_or_stress_channel")
-    if strains is not None:
-        if not strains:
-            return (False, "empty_strain_channel")
-        for v in strains:
-            try:
-                eps = _finite_number(v, field_name="strain")
-            except (ValueError, TypeError):
-                return (False, "non_finite_strain_value")
-            if eps <= -1.0:
-                return (False, "invalid_strain_at_or_below_minus_one")
-    return (True, "eligible_pre_necking_up_to_peak_strain")
-
-
-def convert_engineering_to_true_pre_necking(
+def _validate_pre_necking_series(
     engineering_strain: Sequence[float],
     engineering_stress_mpa: Sequence[float],
     *,
-    stress_convention: str | StressConvention,
-    material_class: str,
     peak_strain: float | None = None,
-) -> TrueStressStrainResult:
-    """规则 4：致密金属预颈缩区工程应力-应变 -> 真应力-真应变换算守卫函数.
-
-    严格守住 Dieter / Callister 教材三道前置条件（只接受严格合规的预颈缩段，裁剪由调用方显式完成）：
-    1. 仅允许 `stress_convention == 'engineering'`；
-    2. 仅允许致密金属（精确匹配 `material_class == '金属'`），显式拒绝高分子、复材、陶瓷及其他标签；
-    3. 强制限制在最大力点/颈缩起始点之前（`epsilon <= epsilon_peak`），显式传入 `peak_strain`
-       只能收紧而绝不能放宽检测到的最大力点上限；对任何越过峰值点或含 `epsilon <= -1` 的输入直接抛出 `ValueError`。
-    """
-    conv = str(stress_convention)
-    if conv != StressConvention.ENGINEERING:
-        raise ValueError(
-            f"规则 4：预颈缩真应力换算仅允许 engineering 口径，当前 stress_convention={conv!r}"
-        )
-    if not is_dense_metal_label(material_class):
-        raise ValueError(
-            f"规则 4：体积守恒预颈缩真应力换算仅适用于致密金属（material_class='金属'），"
-            f"当前 material_class={material_class!r}（高分子银纹/空洞、复材与陶瓷不满足体积不变假设）"
-        )
+) -> tuple[list[float], list[float], int, float]:
+    """校验工程应变-应力序列是否满足预颈缩换算的数值域、峰点与应变上限约束."""
     if len(engineering_strain) != len(engineering_stress_mpa) or not engineering_strain:
         raise ValueError("规则 4：工程应变与工程应力序列必须非空且长度一致")
 
@@ -847,6 +796,82 @@ def convert_engineering_to_true_pre_necking(
             f"规则 4：输入包含越过颈缩起始点（peak_index={peak_idx}, "
             f"epsilon_peak={cap_strain:.6g}）的数据点；超过最大力点后体积守恒换算失效"
         )
+    return strains, stresses, peak_idx, cap_strain
+
+
+def assess_true_stress_conversion_eligibility(
+    stress_convention: str | StressConvention,
+    material_class: str | None,
+    *,
+    has_strain: bool,
+    has_stress: bool,
+    strains: Sequence[float] | None = None,
+    stresses: Sequence[float] | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """规则 4：复用预颈缩峰点与应变上限守卫，评估曲线（或其截至峰点的前缀）是否可换算真应力."""
+    conv = str(stress_convention)
+    if conv != StressConvention.ENGINEERING:
+        return (False, f"requires_engineering_stress_convention:{conv}", {})
+    if not is_dense_metal_label(material_class):
+        return (False, f"requires_dense_metal_material_class:{material_class or 'unknown'}", {})
+    if not (has_strain and has_stress):
+        return (False, "missing_strain_or_stress_channel", {})
+    if strains is not None and stresses is not None:
+        if len(strains) != len(stresses) or not strains:
+            return (False, "invalid_strain_stress_length", {})
+        try:
+            eps_vals = [_finite_number(v, field_name="strain") for v in strains]
+            sig_vals = [_finite_number(v, field_name="stress_mpa") for v in stresses]
+        except (ValueError, TypeError):
+            return (False, "non_finite_strain_or_stress", {})
+        if any(e <= -1.0 for e in eps_vals):
+            return (False, "invalid_strain_at_or_below_minus_one", {})
+        peak_idx = max(range(len(sig_vals)), key=lambda i: sig_vals[i])
+        prefix_eps = eps_vals[: peak_idx + 1]
+        prefix_sig = sig_vals[: peak_idx + 1]
+        try:
+            _, _, _, cap_strain = _validate_pre_necking_series(prefix_eps, prefix_sig)
+        except ValueError:
+            return (False, "pre_necking_strain_exceeds_peak_strain", {})
+        boundary = {
+            "true_stress_conversion_pre_necking_end_index": peak_idx,
+            "true_stress_conversion_max_strain": cap_strain,
+        }
+        if peak_idx == len(sig_vals) - 1:
+            return (True, "eligible_full_curve_pre_necking", boundary)
+        return (True, "eligible_pre_necking_prefix_up_to_peak_index", boundary)
+    return (True, "eligible_pre_necking_up_to_peak_strain", {})
+
+
+def convert_engineering_to_true_pre_necking(
+    engineering_strain: Sequence[float],
+    engineering_stress_mpa: Sequence[float],
+    *,
+    stress_convention: str | StressConvention,
+    material_class: str,
+    peak_strain: float | None = None,
+) -> TrueStressStrainResult:
+    """规则 4：致密金属预颈缩区工程应力-应变 -> 真应力-真应变换算守卫函数.
+
+    严格守住 Dieter / Callister 教材三道前置条件（只接受严格合规的预颈缩段，裁剪由调用方显式完成）：
+    1. 仅允许 `stress_convention == 'engineering'`；
+    2. 仅允许致密金属（精确匹配 `material_class == '金属'`），显式拒绝高分子、复材、陶瓷及其他标签；
+    3. 强制限制在最大力点/颈缩起始点之前（`epsilon <= epsilon_peak`），显式传入 `peak_strain`
+       只能收紧而绝不能放宽检测到的最大力点上限；对任何越过峰值点或含 `epsilon <= -1` 的输入直接抛出 `ValueError`。
+    """
+    conv = str(stress_convention)
+    if conv != StressConvention.ENGINEERING:
+        raise ValueError(
+            f"规则 4：预颈缩真应力换算仅允许 engineering 口径，当前 stress_convention={conv!r}"
+        )
+    if not is_dense_metal_label(material_class):
+        raise ValueError(
+            f"规则 4：体积守恒预颈缩真应力换算仅适用于致密金属（material_class='金属'），"
+            f"当前 material_class={material_class!r}（高分子银纹/空洞、复材与陶瓷不满足体积不变假设）"
+        )
+    strains, stresses, peak_idx, cap_strain = _validate_pre_necking_series(
+        engineering_strain, engineering_stress_mpa, peak_strain=peak_strain
+    )
 
     true_strain = tuple(math.log1p(e) for e in strains)
     true_stress = tuple(s * (1.0 + e) for e, s in zip(strains, stresses, strict=True))

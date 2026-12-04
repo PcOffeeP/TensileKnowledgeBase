@@ -8,6 +8,7 @@ from tensile_kb.domain.mechanics import (
 
 EXTRACTOR_VERSION = "curve_extract_v2"
 CURVE_RULE_VERSION = "curve_rules_v2"
+MANAGED_CURVE_RULE_VERSIONS: tuple[str, ...] = ("curve_rules_v1", CURVE_RULE_VERSION)
 OFFSET_YIELD_STRAIN = 0.002
 
 
@@ -53,7 +54,8 @@ def _estimate_offset_yield_02(pre_peak_rows, slope, intercept, min_strain):
     prev_diff = prev_s - (slope * (prev_e - OFFSET_YIELD_STRAIN) + intercept)
     for cur_e, cur_s in pts[1:]:
         cur_diff = cur_s - (slope * (cur_e - OFFSET_YIELD_STRAIN) + intercept)
-        if prev_diff > 0.0 >= cur_diff and cur_diff != prev_diff:
+        # 仅在严格前进加载段（cur_e > prev_e）识别 0.2% 偏置交点，防止恒应变跌落或回退段制造伪屈服。
+        if cur_e > prev_e and prev_diff > 0.0 >= cur_diff and cur_diff != prev_diff:
             frac = prev_diff / (prev_diff - cur_diff)
             e_cross = prev_e + frac * (cur_e - prev_e)
             s_cross = prev_s + frac * (cur_s - prev_s)
@@ -69,17 +71,23 @@ def extract_curve_features(rows, cfg):
     params = cfg.extraction.model_dump(mode="json")
     has_strain = "strain" in rows[0]
     has_stress = "stress_mpa" in rows[0]
-    all_strains = [r["strain"] for r in rows if "strain" in r] if has_strain else None
-    eligible, eligible_reason = assess_true_stress_conversion_eligibility(
+    paired_for_true = (
+        [(r["strain"], r["stress_mpa"]) for r in rows if "strain" in r and "stress_mpa" in r]
+        if has_strain and has_stress and cfg.stress_convention != "load_only"
+        else None
+    )
+    eligible, eligible_reason, boundary = assess_true_stress_conversion_eligibility(
         cfg.stress_convention,
         cfg.material_class,
         has_strain=has_strain,
         has_stress=has_stress and cfg.stress_convention != "load_only",
-        strains=all_strains,
+        strains=[e for e, _ in paired_for_true] if paired_for_true is not None else None,
+        stresses=[s for _, s in paired_for_true] if paired_for_true is not None else None,
     )
     params.update(
         true_stress_conversion_eligible=eligible,
         true_stress_conversion_reason=eligible_reason,
+        **boundary,
     )
     features = {
         "feature_params": params,
