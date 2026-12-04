@@ -15,7 +15,12 @@ from tensile_kb.curves.channels import (
     render_normalized_channels_bytes,
     write_normalized_channels_atomic,
 )
-from tensile_kb.curves.extract import CURVE_RULE_VERSION, EXTRACTOR_VERSION, extract_curve_features
+from tensile_kb.curves.extract import (
+    CURVE_RULE_VERSION,
+    EXTRACTOR_VERSION,
+    MANAGED_CURVE_RULE_VERSIONS,
+    extract_curve_features,
+)
 from tensile_kb.datasets.config import CurveDatasetConfig
 from tensile_kb.db.connection import init_database, sqlite_session
 from tensile_kb.domain.models import (
@@ -24,8 +29,9 @@ from tensile_kb.domain.models import (
     ValidityReviewContract,
 )
 from tensile_kb.ingest.dataset_batch import begin_batch, digest, persist
+from tensile_kb.review import compute_experiment_evidence_sha256
 
-CURVE_IMPORTER_VERSION = "curve_ingest_v1"
+CURVE_IMPORTER_VERSION = f"curve_ingest_v2:{EXTRACTOR_VERSION}:{CURVE_RULE_VERSION}"
 
 
 def _snapshot(directory, pattern):
@@ -61,7 +67,32 @@ def _is_protected_record(conn, rid: str) -> bool:
     )
 
 
-def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root=None):
+def _has_evidence_locked_kg_assertion(conn, rid: str) -> bool:
+    """Return True if rid has any human_approved KG assertion binding experiment_evidence_sha256."""
+    rows = conn.execute(
+        "SELECT qualifiers_json FROM kg_assertions "
+        "WHERE experiment_record_id=? AND review_status='human_approved'",
+        (rid,),
+    ).fetchall()
+    for (raw_q,) in rows:
+        try:
+            q = json.loads(raw_q) if raw_q else {}
+        except ValueError:
+            continue
+        if isinstance(q, dict) and q.get("experiment_evidence_sha256"):
+            return True
+    return False
+
+
+def import_curves(
+    db_path,
+    config,
+    input_dir,
+    channels_dir=None,
+    *,
+    project_root=None,
+    allow_reextract_approved_kg: bool = False,
+):
     raw = config.read_bytes()
     cfg = CurveDatasetConfig.model_validate(yaml.safe_load(raw))
     root = (project_root or find_project_root()).resolve()
@@ -218,7 +249,13 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                         f"Cannot change normalized curve channels for protected curve {rid} "
                         "(e.g. column mapping, units, or cross_section_area_mm2)"
                     )
-                features, flags = extract_curve_features(rows, cfg)
+                features, flags = extract_curve_features(
+                    rows,
+                    cfg,
+                    source_file_rel=rel.as_posix(),
+                    file_sha256=checksum,
+                    source_sheet=cfg.sheet_name,
+                )
                 # Collision-free batch-scoped filename derived from full relative path + hash.
                 safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", rel.name)
                 rel_tag = digest(source_id.encode("utf-8"))[:12]
@@ -263,6 +300,11 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                     rule_status=cfg.rule_status,
                     **features,
                 )
+                old_evidence_sha = (
+                    compute_experiment_evidence_sha256(conn, rid)
+                    if old and _has_evidence_locked_kg_assertion(conn, rid)
+                    else None
+                )
                 persist(conn, "experiment_records", ["record_id"], record, ["raw_metadata"])
                 persist(
                     conn,
@@ -271,9 +313,11 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                     curve,
                     ["feature_params", "slope_strain_range"],
                 )
+                rule_placeholders = ",".join("?" for _ in MANAGED_CURVE_RULE_VERSIONS)
                 conn.execute(
-                    "DELETE FROM validity_reviews WHERE record_id=? AND entry_kind='auto_flag' AND rule_version=?",
-                    (rid, CURVE_RULE_VERSION),
+                    f"DELETE FROM validity_reviews WHERE record_id=? AND entry_kind='auto_flag' "
+                    f"AND rule_version IN ({rule_placeholders})",
+                    (rid, *MANAGED_CURVE_RULE_VERSIONS),
                 )
                 for code in flags:
                     review = ValidityReviewContract(
@@ -286,6 +330,33 @@ def import_curves(db_path, config, input_dir, channels_dir=None, *, project_root
                         evidence=features,
                     )
                     persist(conn, "validity_reviews", ["review_id"], review, ["evidence"])
+                # 根据清理并重建后的全部现存自动标旗决定 auto_review_status，避免保留的独立标旗被移出复核队列。
+                has_any_auto_flag = (
+                    conn.execute(
+                        "SELECT 1 FROM validity_reviews "
+                        "WHERE record_id=? AND entry_kind='auto_flag' LIMIT 1",
+                        (rid,),
+                    ).fetchone()
+                    is not None
+                )
+                desired_status = "review_required" if has_any_auto_flag else "pass_preliminary"
+                if record.auto_review_status != desired_status:
+                    conn.execute(
+                        "UPDATE experiment_records SET auto_review_status=? WHERE record_id=?",
+                        (desired_status, rid),
+                    )
+                # 对绑定了证据哈希的已审批 KG 断言，默认禁止静默重算导致断言被同步流程撤下；
+                # 需用户显式传 allow_reextract_approved_kg=True 并在升级后重新复审签发人工结论与图谱快照。
+                if old_evidence_sha is not None and not allow_reextract_approved_kg:
+                    new_evidence_sha = compute_experiment_evidence_sha256(conn, rid)
+                    if new_evidence_sha != old_evidence_sha:
+                        raise ValueError(
+                            f"Cannot silently re-extract curve {rid} with evidence-locked "
+                            f"human_approved KG assertions (evidence sha changed from "
+                            f"{old_evidence_sha[:12]} to {(new_evidence_sha or 'none')[:12]}); "
+                            "re-run with --allow-reextract-approved-kg and re-review/re-approve "
+                            "human verdict and KG snapshot"
+                        )
     except BaseException:
         for artifact in created:
             artifact.unlink(missing_ok=True)

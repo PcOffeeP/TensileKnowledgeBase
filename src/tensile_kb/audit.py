@@ -12,6 +12,10 @@ import yaml
 
 from tensile_kb.config import find_project_root
 from tensile_kb.db.connection import migration_scripts, sqlite_session, verify_history
+from tensile_kb.domain.mechanics import (
+    validate_curve_feature_params_toughness,
+    validate_scalar_metrics,
+)
 
 
 @dataclass(frozen=True)
@@ -258,6 +262,103 @@ def _scan_results(directory: Path, unreadable: list[str]) -> AuditCheck:
     return AuditCheck("results_dir_compliance", not violations, ", ".join(violations))
 
 
+def _format_audit_samples(samples: list[str], total: int) -> str:
+    if not samples:
+        return ""
+    suffix = f" (+{total - len(samples)} more)" if total > len(samples) else ""
+    return "; ".join(samples) + suffix
+
+
+def _scalar_physics_checks(conn) -> list[AuditCheck]:
+    error_samples: list[str] = []
+    warning_samples: list[str] = []
+    error_total = 0
+    warning_total = 0
+    try:
+        cursor = conn.execute(
+            "SELECT benchmark_id, material_class, process_params_json, reported_metrics_json "
+            "FROM scalar_benchmarks ORDER BY benchmark_id"
+        )
+        for row in cursor:
+            bid, material_class, raw_proc_json, raw_json = row[0], row[1], row[2], row[3]
+            try:
+                metrics = json.loads(raw_json)
+                if not isinstance(metrics, dict):
+                    raise TypeError("reported_metrics_json must be a JSON object")
+                proc = json.loads(raw_proc_json) if raw_proc_json else None
+                if proc is not None and not isinstance(proc, dict):
+                    proc = None
+            except (ValueError, TypeError) as exc:
+                error_total += 1
+                if len(error_samples) < 5:
+                    error_samples.append(f"{bid}: invalid reported_metrics_json ({exc})")
+                continue
+            report = validate_scalar_metrics(
+                metrics, material_class=material_class, process_params=proc
+            )
+            for err in report.errors:
+                error_total += 1
+                if len(error_samples) < 5:
+                    error_samples.append(f"{bid}: {err.code}")
+            for warn in report.warnings:
+                warning_total += 1
+                if len(warning_samples) < 5:
+                    warning_samples.append(f"{bid}: {warn.code}")
+    except sqlite3.Error as exc:
+        return [
+            AuditCheck("scalar_physics_constraints", False, str(exc)),
+            AuditCheck("scalar_physics_soft_warnings", True, ""),
+        ]
+    return [
+        AuditCheck(
+            "scalar_physics_constraints",
+            error_total == 0,
+            _format_audit_samples(error_samples, error_total),
+        ),
+        AuditCheck(
+            "scalar_physics_soft_warnings",
+            True,
+            _format_audit_samples(warning_samples, warning_total),
+        ),
+    ]
+
+
+def _curve_toughness_check(conn) -> AuditCheck:
+    samples: list[str] = []
+    total = 0
+    try:
+        cursor = conn.execute(
+            "SELECT curve_id, stress_convention, strain_method, peak_stress_mpa, feature_params_json "
+            "FROM curve_records ORDER BY curve_id"
+        )
+        for row in cursor:
+            cid, stress_conv, strain_method, peak_stress, raw_json = (
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+            )
+            try:
+                params = json.loads(raw_json)
+                if not isinstance(params, dict):
+                    raise TypeError("feature_params_json must be a JSON object")
+            except (ValueError, TypeError) as exc:
+                total += 1
+                if len(samples) < 5:
+                    samples.append(f"{cid}: invalid feature_params_json ({exc})")
+                continue
+            for msg in validate_curve_feature_params_toughness(
+                stress_conv, params, peak_stress_mpa=peak_stress, strain_method=strain_method
+            ):
+                total += 1
+                if len(samples) < 5:
+                    samples.append(f"{cid}: {msg}")
+    except sqlite3.Error as exc:
+        return AuditCheck("curve_toughness_bounds", False, str(exc))
+    return AuditCheck("curve_toughness_bounds", total == 0, _format_audit_samples(samples, total))
+
+
 def database_checks(conn):
     checks = []
     try:
@@ -280,6 +381,8 @@ def database_checks(conn):
             checks.append(AuditCheck(name, conn.execute(query).fetchone() is None))
         except sqlite3.Error as exc:
             checks.append(AuditCheck(name, False, str(exc)))
+    checks.extend(_scalar_physics_checks(conn))
+    checks.append(_curve_toughness_check(conn))
     return checks
 
 
