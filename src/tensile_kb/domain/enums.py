@@ -52,6 +52,8 @@ class CurveAutoFlagCode(StrEnum):
     PRE_PEAK_LOAD_DROP = "curve_pre_peak_load_drop"
     LOW_LINEAR_R2 = "curve_low_linear_r2"
     INSUFFICIENT_FIT_POINTS = "curve_insufficient_fit_points"
+    YIELD_TO_MODULUS_ANOMALY = "curve_yield_to_modulus_anomaly"
+    YIELD_TO_MODULUS_UNIT_MISMATCH = "curve_yield_to_modulus_unit_mismatch"
 
 
 class VisualAutoFlagCode(StrEnum):

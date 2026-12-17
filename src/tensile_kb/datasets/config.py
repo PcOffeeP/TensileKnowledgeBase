@@ -12,7 +12,7 @@ from tensile_kb.domain.enums import (
     StrainMethod,
     StressConvention,
 )
-from tensile_kb.domain.models import ContractBase
+from tensile_kb.domain.models import SHA256_HEX_PATTERN, ContractBase
 
 
 class ColumnMapping(ContractBase):
@@ -76,12 +76,21 @@ class CurveColumnsConfig(ContractBase):
         return self
 
 
+class FractureConfirmationSpec(ContractBase):
+    """逐试样独立断裂证据绑定：同时锁死相对路径、源文件字节 SHA-256 与工作表名."""
+
+    source_file_rel: str = Field(min_length=1)
+    file_sha256: str = Field(pattern=SHA256_HEX_PATTERN)
+    source_sheet: str | None = None
+
+
 class CurveExtractionConfig(ContractBase):
     strain_range: tuple[float, float] | None = None
     min_fit_points: int = Field(default=5, ge=2)
     min_linear_r2: float = Field(default=0.98, ge=0, le=1)
     load_drop_min_ratio: float = Field(default=0.05, gt=0, le=1)
     pre_peak_slip_drop_ratio: float = Field(default=0.15, gt=0, le=1)
+    fracture_confirmations: list[FractureConfirmationSpec] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def interval(self):

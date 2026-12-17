@@ -5,10 +5,11 @@ import yaml
 from tensile_kb.datasets.config import ScalarDatasetConfig
 from tensile_kb.datasets.table import finite, read_rows
 from tensile_kb.db.connection import init_database, sqlite_session
+from tensile_kb.domain.mechanics import SCALAR_PHYSICS_RULE_VERSION
 from tensile_kb.domain.models import ScalarBenchmarkContract
 from tensile_kb.ingest.dataset_batch import begin_batch, digest, persist
 
-SCALAR_IMPORTER_VERSION = "scalar_table_v1"
+SCALAR_IMPORTER_VERSION = f"scalar_table_v2:{SCALAR_PHYSICS_RULE_VERSION}"
 
 
 def _map(row, columns):
